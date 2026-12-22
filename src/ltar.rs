@@ -14,6 +14,82 @@ const COMPRESSION_LEVEL: i32 = 19;
 #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
 const DICT_V1: &[u8] = include_bytes!("../dict/v1.dict");
 
+/// zstd decompression contexts that each thread keeps between files.
+///
+/// A new context allocates a window buffer of several megabytes, and the
+/// dictionary is parsed again for each copy. Unpacking makes thousands of
+/// small files, so a new context for each file spends more time on memory
+/// than on decompression. A thread unpacks one file at a time, so one context
+/// for each thread is enough. The context is reset at the start of each use,
+/// which also clears what a damaged or unfinished frame left behind.
+#[cfg(feature = "zstd")]
+mod decoder {
+  use std::cell::RefCell;
+  use std::io;
+  use std::thread::LocalKey;
+  use zstd::stream::read::Decoder;
+  use zstd::zstd_safe::{DCtx, ResetDirective};
+
+  type Slot = RefCell<Option<DCtx<'static>>>;
+
+  thread_local! {
+    static PLAIN: Slot = const { RefCell::new(None) };
+    #[cfg(feature = "zstd-dict")]
+    static DICT: Slot = const { RefCell::new(None) };
+  }
+
+  #[cfg(feature = "zstd-dict")]
+  fn dict_v1() -> &'static zstd::dict::DecoderDictionary<'static> {
+    static DICT_V1: std::sync::OnceLock<zstd::dict::DecoderDictionary<'static>> =
+      std::sync::OnceLock::new();
+    DICT_V1.get_or_init(|| zstd::dict::DecoderDictionary::copy(super::DICT_V1))
+  }
+
+  /// The error of a zstd call, in the form that the `zstd` crate gives.
+  fn zstd_error(code: usize) -> io::Error {
+    io::Error::other(zstd::zstd_safe::get_error_name(code))
+  }
+
+  fn with_context<T, E: From<io::Error>>(
+    slot: &'static LocalKey<Slot>, init: impl FnOnce() -> io::Result<DCtx<'static>>, src: &[u8],
+    f: impl FnOnce(Decoder<'_, &[u8]>) -> Result<T, E>,
+  ) -> Result<T, E> {
+    slot.with_borrow_mut(|ctx| {
+      let ctx = match ctx {
+        Some(ctx) => ctx,
+        empty => empty.insert(init()?),
+      };
+      ctx.reset(ResetDirective::SessionOnly).map_err(zstd_error)?;
+      f(Decoder::with_context(src, ctx))
+    })
+  }
+
+  /// Runs `f` with a decoder of the zstd frame `src`, which has no dictionary.
+  pub(super) fn plain<T, E: From<io::Error>>(
+    src: &[u8], f: impl FnOnce(Decoder<'_, &[u8]>) -> Result<T, E>,
+  ) -> Result<T, E> {
+    with_context(&PLAIN, || Ok(DCtx::create()), src, f)
+  }
+
+  /// Runs `f` with a decoder of the zstd frame `src`, which uses the `v1`
+  /// dictionary.
+  #[cfg(feature = "zstd-dict")]
+  pub(super) fn with_dict<T, E: From<io::Error>>(
+    src: &[u8], f: impl FnOnce(Decoder<'_, &[u8]>) -> Result<T, E>,
+  ) -> Result<T, E> {
+    let init = || {
+      let mut ctx = DCtx::create();
+      ctx.ref_ddict(dict_v1().as_ddict()).map_err(zstd_error)?;
+      Ok(ctx)
+    };
+    with_context(&DICT, init, src, f)
+  }
+
+  /// `with_dict` without the dictionary, for builds that have no dictionary.
+  #[cfg(not(feature = "zstd-dict"))]
+  pub(super) use self::plain as with_dict;
+}
+
 const COMPRESSION_ZSTD: u8 = 0;
 const COMPRESSION_LGZ: u8 = 1;
 const COMPRESSION_HASH_PLAIN: u8 = 2;
@@ -453,8 +529,6 @@ pub fn unpack<R: BufRead + Seek>(
       Ok::<_, io::Error>(())
     }
   };
-  #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
-  let dict = zstd::dict::DecoderDictionary::copy(DICT_V1);
   let compression =
     if version < LtarVersion::V2 { COMPRESSION_HASH_PLAIN } else { tarfile.read_u8()? };
   let extra = read_extra(compression, &mut buf, &mut tarfile)?;
@@ -478,8 +552,6 @@ pub fn unpack<R: BufRead + Seek>(
         extra,
         &mut buf,
         &mut uncommitted,
-        #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
-        &dict,
       )?
     }
   }
@@ -501,8 +573,6 @@ pub fn unpack<R: BufRead + Seek>(
           extra,
           &mut buf,
           &mut uncommitted,
-          #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
-          &dict,
         )?;
       }
     } else if read_cstr(&mut buf, &mut tarfile)? {
@@ -529,7 +599,6 @@ fn unpack_one<R: BufRead>(
   _version: LtarVersion, tarfile: &mut R, trace_override: Option<u64>, verbose: bool,
   path: PathBuf, compression: u8, extra: Vec<PathBuf>, buf: &mut Vec<u8>,
   uncommitted: &mut Vec<StagedFile>,
-  #[cfg(all(feature = "zstd", feature = "zstd-dict"))] dict: &zstd::dict::DecoderDictionary<'_>,
 ) -> Result<(), UnpackError> {
   if verbose {
     println!("copying {}, compression = {compression}", path.display());
@@ -542,38 +611,42 @@ fn unpack_one<R: BufRead>(
       buf.clear();
       buf.resize(tarfile.read_u64::<LE>()? as usize, 0);
       tarfile.read_exact(buf)?;
-      let reader = std::io::Cursor::new(&**buf);
-      #[cfg(feature = "zstd")]
-      let reader = zstd::stream::Decoder::new(reader)?;
-      let mut file = TempFile::new(path)?;
-      if let Some(hash) = trace_override {
-        // The depHash was stripped from this opaque trace at pack time; parse the
-        // JSON straight out of the decompression stream and splice it back in,
-        // without needing to understand the rest of the schema.
-        let mut value = serde_json::from_reader::<_, serde_json::Value>(reader)
-          .map_err(|_| UnpackError::BadLtar)?;
-        if let Some(obj) = value
-          .as_object_mut()
-          .filter(|o| o.get("schemaVersion").and_then(|v| v.as_str()) == Some(TRACE_SCHEMA_V3))
-        {
-          obj.insert("depHash".into(), serde_json::Value::String(format!("{hash:016x}")));
+      let write = |mut reader: &mut dyn io::Read| -> Result<StagedFile, UnpackError> {
+        let mut file = TempFile::new(path)?;
+        if let Some(hash) = trace_override {
+          // The depHash was stripped from this opaque trace at pack time; parse the
+          // JSON straight out of the decompression stream and splice it back in,
+          // without needing to understand the rest of the schema.
+          let mut value = serde_json::from_reader::<_, serde_json::Value>(reader)
+            .map_err(|_| UnpackError::BadLtar)?;
+          if let Some(obj) = value
+            .as_object_mut()
+            .filter(|o| o.get("schemaVersion").and_then(|v| v.as_str()) == Some(TRACE_SCHEMA_V3))
+          {
+            obj.insert("depHash".into(), serde_json::Value::String(format!("{hash:016x}")));
+          }
+          file.write_all(&serde_json::to_vec(&value).unwrap())?;
+        } else {
+          io::copy(&mut reader, &mut *file)?;
         }
-        file.write_all(&serde_json::to_vec(&value).unwrap())?;
-      } else {
-        std::io::copy(&mut { reader }, &mut *file)?;
-      }
-      uncommitted.push(file.stage());
+        Ok(file.stage())
+      };
+      #[cfg(feature = "zstd")]
+      let file = decoder::plain(buf, |mut reader| write(&mut reader))?;
+      #[cfg(not(feature = "zstd"))]
+      let file = write(&mut &buf[..])?;
+      uncommitted.push(file);
     }
     COMPRESSION_LGZ | COMPRESSION_LGZ_MODULE => {
       buf.clear();
       buf.resize(tarfile.read_u64::<LE>()? as usize, 0);
       tarfile.read_exact(buf)?;
-      let reader = std::io::Cursor::new(&**buf);
-      #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
-      let reader = zstd::stream::Decoder::with_prepared_dictionary(reader, dict)?;
-      #[cfg(all(feature = "zstd", not(feature = "zstd-dict")))]
-      let reader = zstd::stream::Decoder::new(reader)?;
-      let (buf, ranges) = lgz::decompress(reader, extra.len() + 1);
+      #[cfg(feature = "zstd")]
+      let (buf, ranges) = decoder::with_dict(buf, |reader| {
+        Ok::<_, UnpackError>(lgz::decompress(reader, extra.len() + 1))
+      })?;
+      #[cfg(not(feature = "zstd"))]
+      let (buf, ranges) = lgz::decompress(&buf[..], extra.len() + 1);
       for (r, path) in ranges.into_iter().zip([path].into_iter().chain(extra)) {
         let mut file = TempFile::new(path)?;
         file.write_all(&buf[r])?;
