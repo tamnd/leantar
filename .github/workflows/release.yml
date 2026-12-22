@@ -1,147 +1,176 @@
 name: Release
+
+# A tag of this fork looks like v0.1.21-zan.1, so that it is never the same
+# as a tag of leangz.
 on:
   push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
-      - "v[0-9]+.[0-9]+.[0-9]+-*"
+    tags: ["v[0-9]+.[0-9]+.[0-9]+-zan.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build, for example v0.1.21-zan.1
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_VERSION: "1.100.1"
 
 jobs:
-  dist:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Check that the tag matches the crate version
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tag="${INPUT_TAG:-${REF_NAME}}"
+          version="${tag#v}"
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "${version}" != "${crate}" ]; then
+            echo "Tag ${tag} does not match the crate version ${crate}" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
-      fail-fast: false # don't fail other jobs if one fails
+      fail-fast: false
       matrix:
         include:
-          - name: Linux
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            cross: true
-          - name: Linux aarch64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            cross: true
-          - name: Windows
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            RUSTFLAGS: -C target-feature=+crt-static
-          - name: MacOS
-            os: macos-latest
-            target: x86_64-apple-darwin
-          - name: MacOS aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            cross: true
-    runs-on: ${{ matrix.os }}
-    name: ${{ matrix.name }}
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, musl: true, test: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true, test: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, test: true }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, test: true }
     env:
-      RUSTFLAGS: ${{ matrix.RUSTFLAGS }}
+      TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+      # The Windows build links the C runtime into the program, as in leangz.
+      RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          targets: ${{ matrix.target }}
-
-      - name: Install cross
-        if: matrix.cross
-        run: cargo install cross --locked
-
-      - name: Test
-        if: matrix.target != 'aarch64-apple-darwin'
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.tag }}
+      - name: Install musl tools
+        if: matrix.musl
         run: |
-          ${{ matrix.cross && 'cross' || 'cargo' }} test --release --locked --target ${{ matrix.target }}
-
-      - name: Build
-        run: |
-          ${{ matrix.cross && 'cross' || 'cargo' }} build --release --locked --target ${{ matrix.target }}
-
-      - name: Strip release binary (linux and macos)
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-apple-darwin'
-        run: strip "target/${{ matrix.target }}/release/leantar"
-
-      - name: Strip release binary (arm)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          docker run --rm -v \
-            "$PWD/target:/target:Z" \
-            rustembedded/cross:${{ matrix.target }} \
-            aarch64-linux-gnu-strip \
-            /target/${{ matrix.target }}/release/leantar
-
-      - name: Build archive
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          # zstd is C code. Compile it with musl-gcc, so that it does not
+          # use glibc symbols that musl does not have.
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - name: Install Rust
         shell: bash
         run: |
-          mkdir dist
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            cp "target/${{ matrix.target }}/release/leantar.exe" "dist/"
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --target "${TARGET}"
+          rustup default "${RUST_VERSION}"
+      - name: Test
+        if: matrix.test
+        shell: bash
+        run: cargo test --release --locked --target "${TARGET}"
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked --target "${TARGET}" --bin leantar
+      - name: Package
+        id: package
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          name="leantar-${TAG}-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp README.md LICENSE "dist/${name}/"
+          if [[ "${TARGET}" == *windows* ]]; then
+            cp "target/${TARGET}/release/leantar.exe" "dist/${name}/"
+            (cd dist && 7z a -tzip "${name}.zip" "${name}" > /dev/null)
+            archive="dist/${name}.zip"
           else
-            cp "target/${{ matrix.target }}/release/leantar" "dist/"
+            cp "target/${TARGET}/release/leantar" "dist/${name}/"
+            chmod +x "dist/${name}/leantar"
+            tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+            archive="dist/${name}.tar.gz"
           fi
-
-      - uses: actions/upload-artifact@v4
+          # Hash the file inside dist, so that the checksum file names the
+          # archive with no directory.
+          file="${archive#dist/}"
+          if command -v sha256sum > /dev/null; then
+            (cd dist && sha256sum "${file}") > "${archive}.sha256"
+          else
+            (cd dist && shasum -a 256 "${file}") > "${archive}.sha256"
+          fi
+          if grep -q / "${archive}.sha256"; then
+            echo "The checksum file has a path: $(cat "${archive}.sha256")" >&2
+            exit 1
+          fi
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          name: bins-${{ matrix.target }}
-          path: dist
+          subject-path: ${{ steps.package.outputs.archive }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/leantar-*-${{ matrix.target }}.*
+          if-no-files-found: error
 
   publish:
-    name: Publish
-    needs: [dist]
+    name: Publish the GitHub release
+    needs: [plan, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Checkout sources
-        uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-      - run: ls -al bins-*
-
-      - name: Calculate tag name
-        run: |
-          name=dev
-          if [[ $GITHUB_REF == refs/tags/v* ]]; then
-            name=${GITHUB_REF:10}
-          fi
-          echo ::set-output name=val::$name
-          echo TAG=$name >> $GITHUB_ENV
-        id: tagname
-
-      - name: Build archive
-        shell: bash
-        run: |
-          set -ex
-
-          rm -rf tmp
-          mkdir tmp
-          mkdir dist
-
-          for dir in bins-* ; do
-            platform=${dir#"bins-"}
-            unset exe
-            if [[ $platform =~ "windows" ]]; then
-              exe=".exe"
-            fi
-            pkgname=leantar-$TAG-$platform
-            mkdir tmp/$pkgname
-            # cp LICENSE README.md tmp/$pkgname
-            mv bins-$platform/leantar$exe tmp/$pkgname
-            chmod +x tmp/$pkgname/leantar$exe
-
-            if [ "$exe" = "" ]; then
-              tar czf dist/$pkgname.tar.gz -C tmp $pkgname
-            else
-              (cd tmp && 7z a -r ../dist/$pkgname.zip $pkgname)
-            fi
-          done
-
-      - name: Upload binaries to release
-        uses: svenstaro/upload-release-action@v2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: dist/*
-          file_glob: true
-          tag: ${{ steps.tagname.outputs.val }}
-          overwrite: true
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Write the checksum file
+        run: |
+          cd dist
+          cat ./*.sha256 > sha256.sum
+          cat sha256.sum
+          sha256sum -c sha256.sum
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cat > notes.md <<EOF
+          leantar ${VERSION}, from the tamnd fork of leangz. README.md in each
+          archive says what is changed from leangz. sha256.sum has the SHA-256
+          of each archive. Check the build attestation with:
 
-      - name: Extract version
-        id: extract-version
-        run: echo "tag-name=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+              gh attestation verify <archive> --repo ${GITHUB_REPOSITORY}
+          EOF
+          gh release create "${TAG}" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/sha256.sum \
+            --repo "${GITHUB_REPOSITORY}" --title "leantar ${VERSION}" --notes-file notes.md --verify-tag
