@@ -1065,7 +1065,9 @@ impl<W: Write> LgzWriter<'_, W> {
           let (ptr2, pos) = parse_u64(self.buf, pos);
           let Some(data1) = get_expr_data(self.buf, self.offset, ptr1) else { break };
           let Some(data2) = get_expr_data(self.buf, self.offset, ptr2) else { break };
-          if exprish::expr_app_data(self.cfg.expr_hash_v2, data1, data2) == parse_u64(self.buf, pos).0 {
+          if exprish::expr_app_data(self.cfg.expr_hash_v2, data1, data2)
+            == parse_u64(self.buf, pos).0
+          {
             ptr = Some(ptr1);
             stack.push(ptr2);
             if ptr1 & 1 == 0 && !self.is_reused(ptr1) {
@@ -1276,7 +1278,9 @@ impl<W: Write> LgzWriter<'_, W> {
         let (bi, _) = parse_u64(self.buf, pos);
         let data1 = get_expr_data(self.buf, self.offset, ty)?;
         let data2 = get_expr_data(self.buf, self.offset, body)?;
-        if exprish::expr_binder_data(self.cfg.expr_hash_v2, ctor == 7, data1, data2) == data && bi & !3 == 0 {
+        if exprish::expr_binder_data(self.cfg.expr_hash_v2, ctor == 7, data1, data2) == data
+          && bi & !3 == 0
+        {
           self.write_op(mode, LgzMode::Exprish, (ctor << 2) + bi as u8);
           self.write_obj(name, LgzMode::Exprish);
           self.write_obj(ty, LgzMode::Exprish);
@@ -1338,8 +1342,7 @@ impl<W: Write> LgzWriter<'_, W> {
         if exprish::expr_mdata_data(
           self.cfg.expr_hash_v2,
           get_expr_data(self.buf, self.offset, ptr2)?,
-        )
-          == parse_u64(self.buf, pos).0
+        ) == parse_u64(self.buf, pos).0
         {
           self.write_op(mode, LgzMode::Exprish, exprish::EXPR_MDATA);
           self.write_obj(ptr1, LgzMode::Normal);
@@ -1546,7 +1549,9 @@ pub fn decompress(mut infile: impl Read, mut n: usize) -> (Vec<u8>, Vec<Range<us
   let base = (infile.read_u32::<LE>().unwrap() as u64) << 16;
   let mut w = LgzDecompressor {
     cfg: Config { use_gmp: use_gmp(false), expr_hash_v2: v4_layout },
-    buf: Vec::with_capacity(infile.read_u64::<LE>().unwrap() as usize),
+    // The size comes from the file, so it is only a hint. Reserve at most
+    // 64 MiB from it; a larger output grows the buffer as it is written.
+    buf: Vec::with_capacity((infile.read_u64::<LE>().unwrap() as usize).min(64 << 20)),
     file: WithPosition { r: infile, pos: 8 },
     offset: base,
     // depth: 0,
@@ -1687,9 +1692,16 @@ impl<R: Read> LgzDecompressor<R> {
     pos
   }
 
+  /// Reads `size` bytes into `self.temp`. The size comes from the file, so
+  /// the buffer grows only with the bytes that are really there.
+  fn read_temp(&mut self, size: usize) {
+    self.temp.clear();
+    let n = (&mut self.file).take(size as u64).read_to_end(&mut self.temp).unwrap();
+    assert_eq!(n, size, "unexpected end of the lgz data");
+  }
+
   fn copy(&mut self, size: usize, size_padded: usize) {
-    self.temp.resize(size, 0);
-    self.file.read_exact(&mut self.temp).unwrap();
+    self.read_temp(size);
     self.temp.resize(size_padded, 0);
     self.buf.write_all(&self.temp).unwrap();
   }
@@ -1773,8 +1785,7 @@ impl<R: Read> LgzDecompressor<R> {
   fn write_sized_str(&mut self) -> u64 {
     let tag = self.file.read_u8().unwrap();
     let size = self.read_i64(tag) as usize;
-    self.temp.resize(size, 0);
-    self.file.read_exact(&mut self.temp).unwrap();
+    self.read_temp(size);
     let len = self.temp.iter().filter(|&&c| c & 0xC0 != 0x80).count();
     self.temp.push(0);
     self.write_str_obj(len as u64)
@@ -2147,8 +2158,7 @@ impl<R: Read> LgzDecompressor<R> {
           self.write_u64(self.pos() + 8);
           self.copy(size, size);
         } else {
-          self.temp.resize(size, 0);
-          self.file.read_exact(&mut self.temp).unwrap();
+          self.read_temp(size);
           let mut size2 = size >> 2;
           if self.temp[size - 4..] == [0; 4] {
             size2 -= 1

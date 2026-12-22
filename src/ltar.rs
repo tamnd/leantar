@@ -4,7 +4,7 @@ use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, BufRead, ErrorKind, Seek, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::lgz;
@@ -64,6 +64,80 @@ mod decoder {
     })
   }
 
+  /// The largest output that one zstd call makes. A frame with more output is
+  /// decoded as a stream.
+  const MAX_ONE_CALL: usize = 64 << 20;
+
+  thread_local! {
+    /// The output of the last frame. The thread keeps it for the next file.
+    static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+  }
+
+  /// Decodes the zstd frame `src` in one call, and runs `f` on the output.
+  ///
+  /// One call writes straight into the output buffer, so zstd needs no window
+  /// buffer, and the buffer is used again for the next file. The size in the
+  /// frame header comes from the archive, so it is only a first guess, and
+  /// the buffer never grows past `MAX_ONE_CALL`. `f` gets `None` if the
+  /// output is larger than that.
+  fn decode<T>(
+    slot: &'static LocalKey<Slot>, init: impl FnOnce() -> io::Result<DCtx<'static>>, src: &[u8],
+    f: impl FnOnce(Option<&[u8]>) -> T,
+  ) -> io::Result<T> {
+    let mut size = match zstd::zstd_safe::get_frame_content_size(src) {
+      Ok(Some(n)) => usize::try_from(n).unwrap_or(usize::MAX),
+      _ => src.len().saturating_mul(8),
+    }
+    .clamp(4096, MAX_ONE_CALL);
+    let done = slot.with_borrow_mut(|ctx| {
+      let ctx = match ctx {
+        Some(ctx) => ctx,
+        empty => empty.insert(init()?),
+      };
+      OUT.with_borrow_mut(|out| loop {
+        out.clear();
+        out.reserve_exact(size);
+        ctx.reset(ResetDirective::SessionOnly).map_err(zstd_error)?;
+        match ctx.decompress(out, src) {
+          Ok(_) => return Ok(true),
+          Err(code)
+            if zstd::zstd_safe::get_error_name(code) == "Destination buffer is too small" =>
+          {
+            if out.capacity() >= MAX_ONE_CALL {
+              out.clear();
+              return Ok(false)
+            }
+            size = (out.capacity() * 2).min(MAX_ONE_CALL)
+          }
+          Err(code) => return Err(zstd_error(code)),
+        }
+      })
+    })?;
+    Ok(OUT.with_borrow(|out| f(done.then_some(&out[..]))))
+  }
+
+  /// Decodes the zstd frame `src`, which has no dictionary, in one call.
+  pub(super) fn plain_bytes<T>(src: &[u8], f: impl FnOnce(Option<&[u8]>) -> T) -> io::Result<T> {
+    decode(&PLAIN, || Ok(DCtx::create()), src, f)
+  }
+
+  /// Decodes the zstd frame `src`, which uses the `v1` dictionary, in one call.
+  #[cfg(feature = "zstd-dict")]
+  pub(super) fn dict_bytes<T>(src: &[u8], f: impl FnOnce(Option<&[u8]>) -> T) -> io::Result<T> {
+    decode(&DICT, dict_context, src, f)
+  }
+
+  /// `dict_bytes` without the dictionary, for builds that have no dictionary.
+  #[cfg(not(feature = "zstd-dict"))]
+  pub(super) use self::plain_bytes as dict_bytes;
+
+  #[cfg(feature = "zstd-dict")]
+  fn dict_context() -> io::Result<DCtx<'static>> {
+    let mut ctx = DCtx::create();
+    ctx.ref_ddict(dict_v1().as_ddict()).map_err(zstd_error)?;
+    Ok(ctx)
+  }
+
   /// Runs `f` with a decoder of the zstd frame `src`, which has no dictionary.
   pub(super) fn plain<T, E: From<io::Error>>(
     src: &[u8], f: impl FnOnce(Decoder<'_, &[u8]>) -> Result<T, E>,
@@ -77,12 +151,7 @@ mod decoder {
   pub(super) fn with_dict<T, E: From<io::Error>>(
     src: &[u8], f: impl FnOnce(Decoder<'_, &[u8]>) -> Result<T, E>,
   ) -> Result<T, E> {
-    let init = || {
-      let mut ctx = DCtx::create();
-      ctx.ref_ddict(dict_v1().as_ddict()).map_err(zstd_error)?;
-      Ok(ctx)
-    };
-    with_context(&DICT, init, src, f)
+    with_context(&DICT, dict_context, src, f)
   }
 
   /// `with_dict` without the dictionary, for builds that have no dictionary.
@@ -444,6 +513,18 @@ fn get_version<R: BufRead>(tarfile: &mut R) -> Result<LtarVersion, UnpackError> 
   })
 }
 
+/// Checks that the path `name` of an archive entry stays inside its base
+/// folder: it must be relative, with no `..` part.
+fn relative(name: &str) -> Result<&Path, UnpackError> {
+  use std::path::Component;
+  let path = Path::new(name);
+  if path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+    Ok(path)
+  } else {
+    Err(UnpackError::BadLtar)
+  }
+}
+
 pub fn unpack<R: BufRead + Seek>(
   basedir: &[PathBuf], mut tarfile: R, force: bool, trace_override: Option<u64>, verbose: bool,
 ) -> Result<u64, UnpackError> {
@@ -492,7 +573,7 @@ pub fn unpack<R: BufRead + Seek>(
         basedir
           .get(pathidx as usize)
           .ok_or(UnpackError::NotEnoughPaths(pathidx))?
-          .join(std::str::from_utf8(buf)?),
+          .join(relative(std::str::from_utf8(buf)?)?),
       )),
       false => None,
     })
@@ -500,7 +581,7 @@ pub fn unpack<R: BufRead + Seek>(
   let read_extra =
     |compression: u8, buf: &mut Vec<_>, tarfile: &mut R| -> Result<Vec<PathBuf>, UnpackError> {
       (0..if compression == COMPRESSION_LGZ_MODULE { 2 } else { 0 })
-        .map(|_| Ok(read_cstr_path(true, buf, tarfile)?.unwrap().unwrap()))
+        .map(|_| read_cstr_path(true, buf, tarfile)?.flatten().ok_or(UnpackError::BadLtar))
         .collect()
     };
   let trace_path =
@@ -594,6 +675,31 @@ pub fn unpack<R: BufRead + Seek>(
   }
 }
 
+/// The largest lgz data of one archive entry, after zstd. lgz stops with an
+/// error at this size. The largest in a Mathlib cache is much smaller.
+#[cfg(feature = "zstd")]
+const MAX_LGZ: u64 = 1 << 30;
+
+/// Reads a block of the archive: its length, then its bytes. The length comes
+/// from the archive, so the buffer grows with the bytes that are really there.
+fn read_block(tarfile: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<(), UnpackError> {
+  let len = tarfile.read_u64::<LE>()?;
+  buf.clear();
+  if tarfile.take(len).read_to_end(buf)? as u64 != len {
+    return Err(io::Error::from(ErrorKind::UnexpectedEof).into())
+  }
+  Ok(())
+}
+
+/// Runs `lgz::decompress`, which panics on a damaged file. The panic becomes
+/// `UnpackError::BadLtar`, so that the other files of the batch go on.
+fn lgz_decompress(
+  reader: impl io::Read, n: usize,
+) -> Result<(Vec<u8>, Vec<std::ops::Range<usize>>), UnpackError> {
+  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lgz::decompress(reader, n)))
+    .map_err(|_| UnpackError::BadLtar)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn unpack_one<R: BufRead>(
   _version: LtarVersion, tarfile: &mut R, trace_override: Option<u64>, verbose: bool,
@@ -608,9 +714,7 @@ fn unpack_one<R: BufRead>(
   }
   match compression {
     COMPRESSION_ZSTD => {
-      buf.clear();
-      buf.resize(tarfile.read_u64::<LE>()? as usize, 0);
-      tarfile.read_exact(buf)?;
+      read_block(tarfile, buf)?;
       let write = |mut reader: &mut dyn io::Read| -> Result<StagedFile, UnpackError> {
         let mut file = TempFile::new(path)?;
         if let Some(hash) = trace_override {
@@ -632,24 +736,28 @@ fn unpack_one<R: BufRead>(
         Ok(file.stage())
       };
       #[cfg(feature = "zstd")]
-      let file = decoder::plain(buf, |mut reader| write(&mut reader))?;
+      let file = decoder::plain_bytes(buf, |out| match out {
+        Some(mut out) => write(&mut out),
+        None => decoder::plain(buf, |mut reader| write(&mut reader)),
+      })??;
       #[cfg(not(feature = "zstd"))]
       let file = write(&mut &buf[..])?;
       uncommitted.push(file);
     }
     COMPRESSION_LGZ | COMPRESSION_LGZ_MODULE => {
-      buf.clear();
-      buf.resize(tarfile.read_u64::<LE>()? as usize, 0);
-      tarfile.read_exact(buf)?;
+      read_block(tarfile, buf)?;
+      let n = extra.len() + 1;
       #[cfg(feature = "zstd")]
-      let (buf, ranges) = decoder::with_dict(buf, |reader| {
-        Ok::<_, UnpackError>(lgz::decompress(reader, extra.len() + 1))
-      })?;
+      let (buf, ranges) = decoder::dict_bytes(buf, |out| match out {
+        Some(out) => lgz_decompress(out, n),
+        // lgz keeps all of its output in memory, so put a limit on its input.
+        None => decoder::with_dict(buf, |reader| lgz_decompress(reader.take(MAX_LGZ), n)),
+      })??;
       #[cfg(not(feature = "zstd"))]
-      let (buf, ranges) = lgz::decompress(&buf[..], extra.len() + 1);
+      let (buf, ranges) = lgz_decompress(&buf[..], n)?;
       for (r, path) in ranges.into_iter().zip([path].into_iter().chain(extra)) {
         let mut file = TempFile::new(path)?;
-        file.write_all(&buf[r])?;
+        file.write_all(buf.get(r).ok_or(UnpackError::BadLtar)?)?;
         uncommitted.push(file.stage());
       }
     }
@@ -749,7 +857,7 @@ fn skip_one<R: BufRead + Seek>(
     }
     compression => return Err(UnpackError::UnsupportedCompression(compression)),
   };
-  tarfile.seek_relative(len.try_into().unwrap())?;
+  tarfile.seek_relative(len.try_into().map_err(|_| UnpackError::BadLtar)?)?;
   Ok(())
 }
 
