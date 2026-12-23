@@ -10,20 +10,57 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-/// The stack size of the threads that pack and unpack.  `lgz` recurses once
-/// per object along a chain of objects that point to each other, such as the
-/// cells of a linked list, at about 256 bytes per object, so the default
-/// stacks overflow on a list of some ten thousand elements.  The size is only
-/// reserved, and the system commits the pages when they are first used.
-const STACK_SIZE: usize = 1 << 30;
+/// The stack sizes to try for the threads that pack and unpack, largest
+/// first.  `lgz` recurses once per object along a chain of objects that point
+/// to each other, such as the cells of a linked list, at about 256 bytes per
+/// object, so the default stacks overflow on a list of some ten thousand
+/// elements.  The size is only reserved, and the system commits the pages when
+/// they are first used.  But a limit on the address space (`ulimit -v`) or a
+/// system that does not overcommit can refuse the reservation, so then try a
+/// smaller stack, and at last the default stack of Rust (`None`).
+const STACK_SIZES: [Option<usize>; 3] = [Some(1 << 30), Some(64 << 20), None];
 
 fn main() {
   // The stack size of the main thread is fixed by the system (`ulimit -s`, or
   // 1 MiB on Windows), so do all the work in a thread of our own.
-  let thread = std::thread::Builder::new().stack_size(STACK_SIZE).spawn(run).unwrap();
-  if let Err(e) = thread.join() {
-    std::panic::resume_unwind(e)
+  let mut error = None;
+  for size in STACK_SIZES {
+    let builder = std::thread::Builder::new();
+    let builder = match size {
+      Some(size) => builder.stack_size(size),
+      None => builder,
+    };
+    match builder.spawn(run) {
+      Ok(thread) => {
+        if let Err(e) = thread.join() {
+          std::panic::resume_unwind(e)
+        }
+        return
+      }
+      Err(e) => error = Some(e),
+    }
   }
+  eprintln!("leantar: cannot start a thread: {}", error.expect("no stack size"));
+  std::process::exit(1)
+}
+
+/// Starts a pool of `threads` threads with the largest stack of
+/// [`STACK_SIZES`] that the system gives, and exits if none can start.
+fn thread_pool(threads: usize) -> rayon::ThreadPool {
+  let mut error = None;
+  for size in STACK_SIZES {
+    let builder = ThreadPoolBuilder::new().num_threads(threads);
+    let builder = match size {
+      Some(size) => builder.stack_size(size),
+      None => builder,
+    };
+    match builder.build() {
+      Ok(pool) => return pool,
+      Err(e) => error = Some(e),
+    }
+  }
+  eprintln!("leantar: cannot start {threads} threads: {}", error.expect("no stack size"));
+  std::process::exit(1)
 }
 
 fn run() {
@@ -226,14 +263,10 @@ fn run() {
       .filter(|&jobs| jobs != 0)
       .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
       .unwrap_or(1);
-    ThreadPoolBuilder::new()
-      .num_threads(jobs.min(args_vec.len()).max(1))
-      .stack_size(STACK_SIZE)
-      .build_global()
-      .unwrap();
+    let pool = thread_pool(jobs.min(args_vec.len()).max(1));
     let mut error = AtomicBool::new(false);
     let fail = || error.store(true, std::sync::atomic::Ordering::Relaxed);
-    args_vec.into_par_iter().for_each(|Arg { base, file, hash }| {
+    let unpack = |Arg { base, file, hash }: Arg| {
       if verbose {
         println!("unpacking {file}");
       }
@@ -272,7 +305,8 @@ fn run() {
           fail()
         }
       }
-    });
+    };
+    pool.install(|| args_vec.into_par_iter().for_each(unpack));
     std::process::exit(*error.get_mut() as i32);
   } else {
     let tarfile = args.next().unwrap_or_else(|| help_err("expected OUT.ltar"));
