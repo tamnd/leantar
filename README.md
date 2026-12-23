@@ -11,13 +11,24 @@ them to the original project.
 
 ## Changes from leangz
 
-The fork starts at leangz commit 33570f2, which comes after v0.1.21. The
-`.ltar` format is the same. These files are changed:
+The fork starts at leangz commit 33570f2, which comes after v0.1.21.
+
+Lean v4.37 and later download `leantar` v0.1.22-pre2 or v0.1.22-pre3 from
+github.com/Kha/leangz, a fork of leangz under the same license. Joachim
+Breitner and Sebastian Ullrich wrote its changes. This fork has the source
+of v0.1.22-pre3 from there, as one commit:
+
+- `.olean` files with header version 4 (Lean v4.37) and 5 (Lean v4.38),
+  in `.ltar` files with the new magic numbers `LGZ3` and `LGZ4`.
+- `leantar` packs files that `lgz` cannot pack with plain zstd.
+- Pack and unpack run on threads with a 1 GiB stack.
+
+Our own changes:
 
 - `src/lgz.rs`: `LeanVersion::parse` uses `map_or`, for nightly clippy.
   The behaviour does not change.
-- `Cargo.toml` and `Cargo.lock`: the version is `0.1.21-zan.1`, so that
-  `leantar --version` shows the fork.
+- `Cargo.toml` and `Cargo.lock`: the version is `0.1.22-pre3-zan.1`, so
+  that `leantar --version` shows the fork.
 - `.github/workflows/release.yml`: builds the release archives of the fork
   (see below).
 
@@ -42,7 +53,7 @@ cargo test
 
 ## Releases
 
-A tag `v<version>-zan.<n>`, for example `v0.1.21-zan.1`, starts the
+A tag `v<version>-zan.<n>`, for example `v0.1.22-pre3-zan.1`, starts the
 release workflow. It makes one archive for each of these targets:
 `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
 `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
@@ -57,5 +68,5 @@ Each archive has `leantar`, `README.md` and `LICENSE`. The release also has
 
 ```
 sha256sum -c --ignore-missing sha256.sum
-gh attestation verify leantar-v0.1.21-zan.1-x86_64-unknown-linux-musl.tar.gz --repo tamnd/leantar
+gh attestation verify leantar-v0.1.22-pre3-zan.1-x86_64-unknown-linux-musl.tar.gz --repo tamnd/leantar
 ```
