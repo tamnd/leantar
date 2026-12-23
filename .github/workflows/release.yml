@@ -163,6 +163,21 @@ jobs:
             exit 1
           fi
           "${file}" --version
+      - name: Start on the oldest glibc
+        if: matrix.glibc
+        shell: bash
+        run: |
+          # CentOS 7 has glibc 2.17, for x86_64 and aarch64.
+          docker run --rm -v "${PWD}/target/${TARGET}/release:/w:ro" centos:7 \
+            sh -c 'ldd --version | head -n 1 && /w/leantar --version'
+      - name: Start with no glibc
+        if: matrix.musl
+        shell: bash
+        run: |
+          file "target/${TARGET}/release/leantar"
+          # busybox:musl has no glibc and no dynamic loader of glibc.
+          docker run --rm -v "${PWD}/target/${TARGET}/release:/w:ro" busybox:musl \
+            sh -c 'ls /lib && /w/leantar --version'
       - name: Package
         id: package
         shell: bash

@@ -67,7 +67,7 @@ jobs:
             if [ "$v" = tc ]; then bin=$tc; else bin=$fork; fi
             python3 ci/replay.py "$RUNNER_TEMP/cap" "$bin" "$RUNNER_TEMP/out"
             python3 ci/manifest.py "$RUNNER_TEMP/out" > "$RUNNER_TEMP/m-$v.txt"
-            rm -rf "$RUNNER_TEMP/out"
+            if [ "$v" = tc ]; then rm -rf "$RUNNER_TEMP/out"; fi
             echo "$v: $(wc -l < "$RUNNER_TEMP/m-$v.txt") entries"
           done
           if [ "$(wc -l < "$RUNNER_TEMP/m-tc.txt")" -lt 1000 ]; then
@@ -81,3 +81,23 @@ jobs:
             diff "$RUNNER_TEMP/m-tc.txt" "$RUNNER_TEMP/m-fork.txt" | head -40
             exit 1
           fi
+      - name: Check that the compare finds a changed byte and a changed mode
+        run: |
+          set -euo pipefail
+          out=$RUNNER_TEMP/out
+          file=$(find "$out" -type f -size +0 | sort | head -1)
+          cp -p "$file" "$RUNNER_TEMP/keep"
+          # Flip the low bit of the first byte. The file can be read-only.
+          python3 -c 'import os, sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[0]^=1; m=os.stat(p).st_mode; os.chmod(p, 0o600); open(p,"wb").write(b); os.chmod(p, m)' "$file"
+          python3 ci/manifest.py "$out" > "$RUNNER_TEMP/m-byte.txt"
+          cp -p --remove-destination "$RUNNER_TEMP/keep" "$file"
+          # Flip the execute bit of the owner.
+          python3 -c 'import os, sys; p=sys.argv[1]; os.chmod(p, os.stat(p).st_mode ^ 0o100)' "$file"
+          python3 ci/manifest.py "$out" > "$RUNNER_TEMP/m-mode.txt"
+          for k in byte mode; do
+            if cmp -s "$RUNNER_TEMP/m-tc.txt" "$RUNNER_TEMP/m-$k.txt"; then
+              echo "The compare did not find the changed $k in $file" >&2
+              exit 1
+            fi
+            echo "The compare finds a changed $k"
+          done
