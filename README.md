@@ -12,7 +12,10 @@ them to the original project.
 ## Changes from leangz
 
 The fork starts at leangz commit 33570f2, which comes after v0.1.21. The
-`.ltar` format is the same. These files are changed:
+`.ltar` format is the same. This build does not read the cache of Lean
+v4.37 and later: those archives use the newer magic numbers `LGZ3` and
+`LGZ4`, and `leantar` stops on them with "unrecognized LGZ version".
+These files are changed:
 
 - `src/lgz.rs`: `LeanVersion::parse` uses `map_or`, for nightly clippy.
   The behaviour does not change.
