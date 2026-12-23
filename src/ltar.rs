@@ -54,6 +54,10 @@ mod decoder {
     slot: &'static LocalKey<Slot>, init: impl FnOnce() -> io::Result<DCtx<'static>>, src: &[u8],
     f: impl FnOnce(Decoder<'_, &[u8]>) -> Result<T, E>,
   ) -> Result<T, E> {
+    if !crate::exp().a {
+      let mut ctx = init()?;
+      return f(Decoder::with_context(src, &mut ctx))
+    }
     slot.with_borrow_mut(|ctx| {
       let ctx = match ctx {
         Some(ctx) => ctx,
@@ -62,6 +66,62 @@ mod decoder {
       ctx.reset(ResetDirective::SessionOnly).map_err(zstd_error)?;
       f(Decoder::with_context(src, ctx))
     })
+  }
+
+  /// Decodes the zstd frame `src` in one call into `out`. The frames have no
+  /// content size, so this guesses a size and doubles it until the output fits.
+  fn bulk_into(
+    slot: &'static LocalKey<Slot>, init: impl FnOnce() -> io::Result<DCtx<'static>>, src: &[u8],
+    out: &mut Vec<u8>,
+  ) -> io::Result<()> {
+    let run = |ctx: &mut DCtx<'static>, out: &mut Vec<u8>| -> io::Result<()> {
+      let mut cap = match zstd::zstd_safe::get_frame_content_size(src) {
+        Ok(Some(n)) => n as usize,
+        _ => (src.len() * 16).max(4096),
+      }
+      .max(out.capacity());
+      loop {
+        out.clear();
+        out.reserve(cap);
+        ctx.reset(ResetDirective::SessionOnly).map_err(zstd_error)?;
+        match ctx.decompress(out, src) {
+          Ok(_) => return Ok(()),
+          Err(code)
+            if zstd::zstd_safe::get_error_name(code) == "Destination buffer is too small" =>
+          {
+            cap = out.capacity() * 2
+          }
+          Err(code) => return Err(zstd_error(code)),
+        }
+      }
+    };
+    if !crate::exp().a {
+      let mut ctx = init()?;
+      return run(&mut ctx, out)
+    }
+    slot.with_borrow_mut(|ctx| {
+      let ctx = match ctx {
+        Some(ctx) => ctx,
+        empty => empty.insert(init()?),
+      };
+      run(ctx, out)
+    })
+  }
+
+  /// Decodes the plain zstd frame `src` into `out` in one call.
+  pub(super) fn plain_bulk(src: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    bulk_into(&PLAIN, || Ok(DCtx::create()), src, out)
+  }
+
+  /// Decodes the zstd frame `src`, which uses the `v1` dictionary, into `out` in one call.
+  #[cfg(feature = "zstd-dict")]
+  pub(super) fn dict_bulk(src: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let init = || {
+      let mut ctx = DCtx::create();
+      ctx.ref_ddict(dict_v1().as_ddict()).map_err(zstd_error)?;
+      Ok(ctx)
+    };
+    bulk_into(&DICT, init, src, out)
   }
 
   /// Runs `f` with a decoder of the zstd frame `src`, which has no dictionary.
@@ -88,6 +148,11 @@ mod decoder {
   /// `with_dict` without the dictionary, for builds that have no dictionary.
   #[cfg(not(feature = "zstd-dict"))]
   pub(super) use self::plain as with_dict;
+}
+
+thread_local! {
+  /// The output buffer that each thread keeps between files (switches `b`, `c` and `d`).
+  static OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 const COMPRESSION_ZSTD: u8 = 0;
@@ -537,9 +602,7 @@ pub fn unpack<R: BufRead + Seek>(
   } else {
     cached_create_dir_all(trace_path.parent().ok_or(UnpackError::BadLtar)?)?;
     if version < LtarVersion::V2 {
-      let mut file = TempFile::new(trace_path)?;
-      write!(&mut file, "{trace}")?;
-      uncommitted.push(file.stage());
+      uncommitted.push(crate::put(trace_path, trace.to_string().as_bytes())?);
     } else {
       let extra = read_extra(compression, &mut buf, &mut tarfile)?;
       unpack_one(
@@ -611,60 +674,69 @@ fn unpack_one<R: BufRead>(
       buf.clear();
       buf.resize(tarfile.read_u64::<LE>()? as usize, 0);
       tarfile.read_exact(buf)?;
-      let write = |mut reader: &mut dyn io::Read| -> Result<StagedFile, UnpackError> {
-        let mut file = TempFile::new(path)?;
-        if let Some(hash) = trace_override {
-          // The depHash was stripped from this opaque trace at pack time; parse the
-          // JSON straight out of the decompression stream and splice it back in,
-          // without needing to understand the rest of the schema.
-          let mut value = serde_json::from_reader::<_, serde_json::Value>(reader)
-            .map_err(|_| UnpackError::BadLtar)?;
-          if let Some(obj) = value
-            .as_object_mut()
-            .filter(|o| o.get("schemaVersion").and_then(|v| v.as_str()) == Some(TRACE_SCHEMA_V3))
-          {
-            obj.insert("depHash".into(), serde_json::Value::String(format!("{hash:016x}")));
+      let exp = crate::exp();
+      let file = if trace_override.is_none() && exp.c {
+        OUT.with_borrow_mut(|out| {
+          decoder::plain_bulk(buf, out)?;
+          crate::put(path, out)
+        })?
+      } else if trace_override.is_none() && exp.b {
+        OUT.with_borrow_mut(|out| {
+          out.clear();
+          decoder::plain(buf, |mut reader| io::Read::read_to_end(&mut reader, out))?;
+          crate::put(path, out)
+        })?
+      } else {
+        let write = |mut reader: &mut dyn io::Read| -> Result<StagedFile, UnpackError> {
+          let mut file = TempFile::new(path)?;
+          if let Some(hash) = trace_override {
+            // The depHash was stripped from this opaque trace at pack time; parse the
+            // JSON straight out of the decompression stream and splice it back in,
+            // without needing to understand the rest of the schema.
+            let mut value = serde_json::from_reader::<_, serde_json::Value>(reader)
+              .map_err(|_| UnpackError::BadLtar)?;
+            if let Some(obj) = value
+              .as_object_mut()
+              .filter(|o| o.get("schemaVersion").and_then(|v| v.as_str()) == Some(TRACE_SCHEMA_V3))
+            {
+              obj.insert("depHash".into(), serde_json::Value::String(format!("{hash:016x}")));
+            }
+            file.write_all(&serde_json::to_vec(&value).unwrap())?;
+          } else {
+            io::copy(&mut reader, &mut *file)?;
           }
-          file.write_all(&serde_json::to_vec(&value).unwrap())?;
-        } else {
-          io::copy(&mut reader, &mut *file)?;
-        }
-        Ok(file.stage())
+          Ok(file.stage())
+        };
+        decoder::plain(buf, |mut reader| write(&mut reader))?
       };
-      #[cfg(feature = "zstd")]
-      let file = decoder::plain(buf, |mut reader| write(&mut reader))?;
-      #[cfg(not(feature = "zstd"))]
-      let file = write(&mut &buf[..])?;
       uncommitted.push(file);
     }
     COMPRESSION_LGZ | COMPRESSION_LGZ_MODULE => {
       buf.clear();
       buf.resize(tarfile.read_u64::<LE>()? as usize, 0);
       tarfile.read_exact(buf)?;
-      #[cfg(feature = "zstd")]
-      let (buf, ranges) = decoder::with_dict(buf, |reader| {
-        Ok::<_, UnpackError>(lgz::decompress(reader, extra.len() + 1))
-      })?;
-      #[cfg(not(feature = "zstd"))]
-      let (buf, ranges) = lgz::decompress(&buf[..], extra.len() + 1);
+      let (buf, ranges) = if crate::exp().d {
+        OUT.with_borrow_mut(|out| {
+          decoder::dict_bulk(buf, out)?;
+          Ok::<_, UnpackError>(lgz::decompress(&out[..], extra.len() + 1))
+        })?
+      } else {
+        decoder::with_dict(buf, |reader| {
+          Ok::<_, UnpackError>(lgz::decompress(reader, extra.len() + 1))
+        })?
+      };
       for (r, path) in ranges.into_iter().zip([path].into_iter().chain(extra)) {
-        let mut file = TempFile::new(path)?;
-        file.write_all(&buf[r])?;
-        uncommitted.push(file.stage());
+        uncommitted.push(crate::put(path, &buf[r])?);
       }
     }
     COMPRESSION_HASH_PLAIN => {
-      let mut file = TempFile::new(path)?;
       let trace = trace_override.unwrap_or(tarfile.read_u64::<LE>()?);
-      write!(&mut file, "{trace}")?;
-      uncommitted.push(file.stage());
+      uncommitted.push(crate::put(path, trace.to_string().as_bytes())?);
     }
     COMPRESSION_HASH_JSON => {
       let trace = trace_override.unwrap_or(tarfile.read_u64::<LE>()?);
       let b = BuildTraceV2 { dep_hash: HashDec(trace) };
-      let mut file = TempFile::new(path)?;
-      file.write_all(&serde_json::to_vec(&b).unwrap())?;
-      uncommitted.push(file.stage());
+      uncommitted.push(crate::put(path, &serde_json::to_vec(&b).unwrap())?);
     }
     COMPRESSION_HASH_OUTPUT | COMPRESSION_HASH0_OUTPUT => {
       let hash =
@@ -709,9 +781,7 @@ fn unpack_one<R: BufRead>(
         }
       }
       let b = BuildTraceV3::from_hash(hash, Some(Outputs::LeanModule(m)));
-      let mut file = TempFile::new(path)?;
-      file.write_all(&serde_json::to_vec(&b).unwrap())?;
-      uncommitted.push(file.stage());
+      uncommitted.push(crate::put(path, &serde_json::to_vec(&b).unwrap())?);
     }
     compression => return Err(UnpackError::UnsupportedCompression(compression)),
   }

@@ -1,0 +1,169 @@
+name: Unpack probe
+
+# Experiment, not for merge. Times the unpack of the Mathlib cache with the
+# toolchain's leantar and with this fork under the LT_EXP switches, and
+# compares the trees byte for byte.
+
+on:
+  push:
+    branches: [unpack-exp]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+
+jobs:
+  same:
+    name: Same tree ${{ matrix.mathlib }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mathlib: [v4.36.0, v4.37.1, v4.38.0-rc2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the fork
+        run: cargo build --release --locked --bin leantar
+      - name: Get Mathlib ${{ matrix.mathlib }}
+        run: git clone --quiet --depth 1 --branch "${{ matrix.mathlib }}" https://github.com/leanprover-community/mathlib4 "$RUNNER_TEMP/mathlib"
+      - uses: tamnd/setup-zan@109d7797ef0da8b72a27ca7504f79cd29bc853a1 # v1.2.0
+        with:
+          working-directory: ${{ runner.temp }}/mathlib
+          mathlib-cache: "false"
+          cache: "false"
+      - name: Capture the files that zan gives leantar
+        run: probe/capture.sh "$RUNNER_TEMP/mathlib" "$RUNNER_TEMP/cap"
+      - name: Unpack with each and compare
+        run: |
+          set -euo pipefail
+          tc=$(find ~/.cache/zan/toolchains-v1 -path '*/bin/leantar.real' | head -1)
+          rm -rf "$RUNNER_TEMP/mathlib/.lake/build" "$RUNNER_TEMP"/mathlib/.lake/packages/*/.lake/build
+          for v in tc - abcde; do
+            if [ "$v" = tc ]; then bin=$tc exp=-; else bin=$PWD/target/release/leantar exp=$v; fi
+            python3 probe/replay.py "$RUNNER_TEMP/cap" "$bin" "$RUNNER_TEMP/out" "$exp"
+            python3 probe/manifest.py "$RUNNER_TEMP/out" > "$RUNNER_TEMP/m-$v.txt"
+            rm -rf "$RUNNER_TEMP/out"
+            echo "$v: $(wc -l < "$RUNNER_TEMP/m-$v.txt") entries, $(grep -c ' 100600 ' "$RUNNER_TEMP/m-$v.txt") files with mode 0600, $(grep -c ' 100644 ' "$RUNNER_TEMP/m-$v.txt") with 0644"
+          done
+          awk '{print $2}' "$RUNNER_TEMP/m-tc.txt" | sort | uniq -c
+          for v in - abcde; do
+            if cmp -s "$RUNNER_TEMP/m-tc.txt" "$RUNNER_TEMP/m-$v.txt"; then
+              echo "SAME: fork LT_EXP=$v gives the same names, modes and bytes as the toolchain's leantar"
+            else
+              echo "DIFFERENT: fork LT_EXP=$v"
+              diff "$RUNNER_TEMP/m-tc.txt" "$RUNNER_TEMP/m-$v.txt" | head -20
+              exit 1
+            fi
+          done
+
+  time:
+    name: Time ${{ matrix.arch }} ${{ matrix.disk }}
+    runs-on: ${{ matrix.arch == 'arm' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, arm]
+        disk: [disk, tmpfs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the fork
+        run: cargo build --release --locked --bin leantar
+      - name: Get Mathlib v4.37.1
+        run: git clone --quiet --depth 1 --branch v4.37.1 https://github.com/leanprover-community/mathlib4 "$RUNNER_TEMP/mathlib"
+      - uses: tamnd/setup-zan@109d7797ef0da8b72a27ca7504f79cd29bc853a1 # v1.2.0
+        with:
+          working-directory: ${{ runner.temp }}/mathlib
+          mathlib-cache: "false"
+          cache: "false"
+      - name: Capture needed and full
+        run: |
+          set -euo pipefail
+          # The imports of test/mathlib of setup-zan.
+          probe/capture.sh "$RUNNER_TEMP/mathlib" "$RUNNER_TEMP/cap-needed" \
+            Mathlib.Analysis.SpecialFunctions.Pow.Real Mathlib.Data.Finset.Card \
+            Mathlib.Data.Nat.Prime.Basic Mathlib.Data.Real.Basic \
+            Mathlib.LinearAlgebra.Matrix.Determinant.Basic Mathlib.Tactic.Linarith \
+            Mathlib.Tactic.Ring Mathlib.Topology.Basic
+          probe/capture.sh "$RUNNER_TEMP/mathlib" "$RUNNER_TEMP/cap-full"
+          rm -rf "$RUNNER_TEMP/mathlib/.lake/build" "$RUNNER_TEMP"/mathlib/.lake/packages/*/.lake/build
+      - name: Machine
+        run: |
+          echo "RUNNER $(uname -m), $(nproc) cores, $(lscpu | sed -n 's/^Model name: *//p' | head -1), $(free -g | awk '/Mem:/{print $2}') GB"
+          df -h / "$RUNNER_TEMP"
+      - name: Place
+        run: |
+          if [ "${{ matrix.disk }}" = tmpfs ]; then
+            sudo mkdir -p /ram && sudo mount -t tmpfs -o size=11g tmpfs /ram && sudo chown "$USER" /ram
+            echo "OUTBASE=/ram" >> "$GITHUB_ENV"
+          else
+            echo "OUTBASE=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          fi
+      - name: Time needed and full, 5 rounds
+        run: |
+          set -euo pipefail
+          tc=$(find ~/.cache/zan/toolchains-v1 -path '*/bin/leantar.real' | head -1)
+          fork=$PWD/target/release/leantar
+          probe/bench.sh "$RUNNER_TEMP/cap-needed" "$OUTBASE" needed 5 "$tc" "$fork" "$RUNNER_TEMP/times.tsv"
+          probe/bench.sh "$RUNNER_TEMP/cap-full" "$OUTBASE" full 5 "$tc" "$fork" "$RUNNER_TEMP/times.tsv"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: times-${{ matrix.arch }}-${{ matrix.disk }}
+          path: ${{ runner.temp }}/times.tsv
+          retention-days: 7
+
+  profile:
+    name: Profile x86
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the fork
+        run: cargo build --release --locked --bin leantar
+      - name: Get Mathlib v4.37.1
+        run: git clone --quiet --depth 1 --branch v4.37.1 https://github.com/leanprover-community/mathlib4 "$RUNNER_TEMP/mathlib"
+      - uses: tamnd/setup-zan@109d7797ef0da8b72a27ca7504f79cd29bc853a1 # v1.2.0
+        with:
+          working-directory: ${{ runner.temp }}/mathlib
+          mathlib-cache: "false"
+          cache: "false"
+      - name: Capture full
+        run: |
+          probe/capture.sh "$RUNNER_TEMP/mathlib" "$RUNNER_TEMP/cap"
+          rm -rf "$RUNNER_TEMP/mathlib/.lake/build" "$RUNNER_TEMP"/mathlib/.lake/packages/*/.lake/build
+      - name: Install strace and perf
+        run: |
+          sudo apt-get install -y -q strace linux-tools-common "linux-tools-$(uname -r)" > /dev/null 2>&1 || sudo apt-get install -y -q strace > /dev/null
+          command -v perf || true
+      - name: Calls per variant
+        run: |
+          set -euo pipefail
+          tc=$(find ~/.cache/zan/toolchains-v1 -path '*/bin/leantar.real' | head -1)
+          fork=$PWD/target/release/leantar
+          for v in tc - a b c d abcd abcde; do
+            if [ "$v" = tc ]; then bin=$tc exp=-; else bin=$fork exp=$v; fi
+            rm -rf "$RUNNER_TEMP/out"; sync
+            strace -f -c -S calls -o "$RUNNER_TEMP/c-$v.txt" python3 probe/replay.py "$RUNNER_TEMP/cap" "$bin" "$RUNNER_TEMP/out" "$exp" > /dev/null
+            echo "== $v"
+            head -16 "$RUNNER_TEMP/c-$v.txt" | tail -14
+            tail -1 "$RUNNER_TEMP/c-$v.txt"
+          done
+      - name: perf of the fork, none and abcd
+        run: |
+          fork=$PWD/target/release/leantar
+          command -v perf > /dev/null || { echo "perf is not there"; exit 0; }
+          for v in - abcd; do
+            rm -rf "$RUNNER_TEMP/out"; sync
+            sudo perf record -F 249 -g --call-graph dwarf,16384 -o "$RUNNER_TEMP/perf-$v.data" -- sudo -u "$USER" env "PATH=$PATH" python3 probe/replay.py "$RUNNER_TEMP/cap" "$fork" "$RUNNER_TEMP/out" "$v" > /dev/null 2> "$RUNNER_TEMP/perf-$v.err"
+            echo "== $v: top symbols"
+            sudo perf report -i "$RUNNER_TEMP/perf-$v.data" --no-children --sort sym --stdio -g none 2> /dev/null | grep -v '^#' | grep -v '^$' | head -30
+            echo "== $v: callers of memcpy and memmove"
+            sudo perf report -i "$RUNNER_TEMP/perf-$v.data" --no-children --sort sym --stdio -g caller,0.5,callee,function,percent --symbol-filter=mem 2> /dev/null | grep -v '^$' | head -120
+          done
