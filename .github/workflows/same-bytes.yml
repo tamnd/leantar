@@ -1,0 +1,83 @@
+name: Same bytes
+
+# Unpacks the whole Mathlib cache of three Lean releases with the leantar of
+# the Lean toolchain and with this fork, and fails if the two trees differ
+# in a name, a mode or a byte. The fork is built for glibc and for musl.
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  same:
+    name: Same tree ${{ matrix.mathlib }} ${{ matrix.libc }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mathlib: [v4.36.0, v4.37.1, v4.38.0-rc2]
+        libc: [gnu, musl]
+    env:
+      TARGET: x86_64-unknown-linux-${{ matrix.libc }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install musl tools
+        if: matrix.libc == 'musl'
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          # As in the release: compile zstd with musl-gcc.
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - name: Build the fork
+        run: |
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --target "${TARGET}"
+          cargo "+${RUST_VERSION}" build --release --locked --target "${TARGET}" --bin leantar
+          file "target/${TARGET}/release/leantar"
+      - name: Get Mathlib ${{ matrix.mathlib }}
+        env:
+          MATHLIB: ${{ matrix.mathlib }}
+        run: git clone --quiet --depth 1 --branch "${MATHLIB}" https://github.com/leanprover-community/mathlib4 "$RUNNER_TEMP/mathlib"
+      - uses: tamnd/setup-zan@109d7797ef0da8b72a27ca7504f79cd29bc853a1 # v1.2.0
+        with:
+          working-directory: ${{ runner.temp }}/mathlib
+          mathlib-cache: "false"
+          cache: "false"
+      - name: Capture the files that zan gives leantar
+        run: ci/capture.sh "$RUNNER_TEMP/mathlib" "$RUNNER_TEMP/cap"
+      - name: Unpack with each and compare
+        run: |
+          set -euo pipefail
+          tc=$(find ~/.cache/zan/toolchains-v1 -path '*/bin/leantar.real' | head -1)
+          fork=$PWD/target/${TARGET}/release/leantar
+          echo "toolchain: $("$tc" --version), $(file -b "$tc" | cut -d, -f1-2)"
+          echo "fork: $("$fork" --version), $(file -b "$fork" | cut -d, -f1-2)"
+          for v in tc fork; do
+            if [ "$v" = tc ]; then bin=$tc; else bin=$fork; fi
+            python3 ci/replay.py "$RUNNER_TEMP/cap" "$bin" "$RUNNER_TEMP/out"
+            python3 ci/manifest.py "$RUNNER_TEMP/out" > "$RUNNER_TEMP/m-$v.txt"
+            rm -rf "$RUNNER_TEMP/out"
+            echo "$v: $(wc -l < "$RUNNER_TEMP/m-$v.txt") entries"
+          done
+          if [ "$(wc -l < "$RUNNER_TEMP/m-tc.txt")" -lt 1000 ]; then
+            echo "The toolchain's leantar gave too few files" >&2
+            exit 1
+          fi
+          if cmp -s "$RUNNER_TEMP/m-tc.txt" "$RUNNER_TEMP/m-fork.txt"; then
+            echo "SAME: the fork gives the same names, modes and bytes as the toolchain's leantar"
+          else
+            echo "DIFFERENT: the fork does not give the same tree" >&2
+            diff "$RUNNER_TEMP/m-tc.txt" "$RUNNER_TEMP/m-fork.txt" | head -40
+            exit 1
+          fi
