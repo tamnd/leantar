@@ -60,6 +60,74 @@ run_cmd modifyEnv (floatsExt.addEntry · ⟨#[1.5]⟩)
 run_cmd modifyEnv (floatsExt.addEntry · ⟨#[1.5, 2.5, 3.5]⟩)
 ```
 
+- `ExprHash.olean`, `ExprHash.olean.server`, `ExprHash.olean.private` - A module in the version 4 `.olean` format, whose `Expr` data uses the hashes of leanprover/lean4#16107 (29K, 3.6K, 34K)
+
+`ExprHash` was built with a Lean 4.37.0 prerelease (`lean -o`) from `ExprHash.lean`, which exercises every `Expr` constructor whose hash changed, including a dependent and a non-dependent `let`:
+
+```lean
+module
+
+/-! Exercises every `Expr` constructor whose cached hash changed in leanprover/lean4#16107. -/
+
+public structure Point where
+  x : Nat
+  y : Nat
+
+-- `Expr.proj` (projection function bodies), `Expr.app`, `Expr.lam`
+public def Point.sum (p : Point) : Nat := p.1 + p.2
+
+-- `Expr.forallE`
+public def Pred : Type := (n : Nat) → n = n → Prop
+
+-- `Expr.letE`, dependent and non-dependent
+public def lets (n : Nat) : Nat :=
+  let a := n + 1
+  have b := a * 2
+  a + b
+
+-- a dependent `Expr.letE`: the body only typechecks with the value of `n`
+public def depLet : Fin 2 := let n := 2; (⟨0, by decide⟩ : Fin n)
+
+-- `Expr.mdata` from tactic proofs
+public theorem sum_comm (p : Point) : p.sum = p.y + p.x := by
+  unfold Point.sum
+  omega
+
+def priv (n : Nat) : Nat := (fun k => k + n) n
+
+theorem priv_eq (n : Nat) : priv n = n + n := rfl
+```
+
+- `BigNumbers.olean`, `BigNumbers.olean.server`, `BigNumbers.olean.private` - A module in the version 5 `.olean` format of leanprover/lean4#16240, which stores big numbers as scalar arrays instead of GMP numbers (25K, 3.2K, 15K)
+
+`BigNumbers` was built with a stage 2 build of leanprover/lean4#16240 (`lean -o`) from `BigNumbers.lean`:
+
+```lean
+module
+
+/-!
+Stores big numbers in the version 5 `.olean` format of leanprover/lean4#16240, where they are
+scalar arrays instead of GMP numbers.
+-/
+
+-- big `Nat` literals in `Expr.lit`
+public def big : Nat := 123456789012345678901234567890
+public def bigger : Nat := 2 ^ 200 + 340282366920938463463374607431768211457
+
+-- a big negative `Int` (magnitude and sign byte)
+public def negBig : Int := -98765432109876543210987654321
+
+-- a big `Nat` as a value in a structure
+public structure Box where
+  n : Nat
+
+public def box : Box := ⟨18446744073709551616⟩
+
+theorem big_pos : 0 < big := by decide
+
+def priv : Nat := big * 1000000000000000000000
+```
+
 ## Running the Test
 
 ```bash
@@ -74,12 +142,17 @@ cargo test --test module_compression -- --nocapture
 
 ## Test Structure
 
-The test is located in `tests/module_compression.rs` and includes four tests:
+The test is located in `tests/module_compression.rs` and includes seven tests:
 
 1. **`test_single_olean_roundtrip`** - Tests single file compression
 2. **`test_module_roundtrip`** - Tests module (3-file) compression
 3. **`test_scalar_array_roundtrip`** - Tests single file compression of an `.olean` holding a scalar array
 4. **`test_wide_scalar_array_roundtrip`** - Tests single file compression of an `.olean` holding scalar arrays with 8-byte elements
+5. **`test_v4_module_roundtrip`** - Tests module compression of version 4 `.olean`s, and that their `Expr` hashes are recomputed
+6. **`test_v4_closures_unsupported`** - Tests that a version 4 `.olean` with closures is reported as unsupported
+7. **`test_v5_module_roundtrip`** - Tests module compression of version 5 `.olean`s
+
+`tests/ltar_fallback.rs` packs and unpacks the `ExprHash` module with `leantar`, once as is and once with a closure in its `.olean`, which must then be packed without `lgz`.
 
 ## Expected Behavior
 

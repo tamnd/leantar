@@ -4,7 +4,7 @@ use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, BufRead, ErrorKind, Seek, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::lgz;
@@ -13,6 +13,151 @@ use crate::lgz;
 const COMPRESSION_LEVEL: i32 = 19;
 #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
 const DICT_V1: &[u8] = include_bytes!("../dict/v1.dict");
+
+/// zstd decompression contexts that each thread keeps between files.
+///
+/// A new context allocates a window buffer of several megabytes, and the
+/// dictionary is parsed again for each copy. Unpacking makes thousands of
+/// small files, so a new context for each file spends more time on memory
+/// than on decompression. A thread unpacks one file at a time, so one context
+/// for each thread is enough. The context is reset at the start of each use,
+/// which also clears what a damaged or unfinished frame left behind.
+#[cfg(feature = "zstd")]
+mod decoder {
+  use std::cell::RefCell;
+  use std::io;
+  use std::thread::LocalKey;
+  use zstd::stream::read::Decoder;
+  use zstd::zstd_safe::{DCtx, ResetDirective};
+
+  type Slot = RefCell<Option<DCtx<'static>>>;
+
+  thread_local! {
+    static PLAIN: Slot = const { RefCell::new(None) };
+    #[cfg(feature = "zstd-dict")]
+    static DICT: Slot = const { RefCell::new(None) };
+  }
+
+  #[cfg(feature = "zstd-dict")]
+  fn dict_v1() -> &'static zstd::dict::DecoderDictionary<'static> {
+    static DICT_V1: std::sync::OnceLock<zstd::dict::DecoderDictionary<'static>> =
+      std::sync::OnceLock::new();
+    DICT_V1.get_or_init(|| zstd::dict::DecoderDictionary::copy(super::DICT_V1))
+  }
+
+  /// The error of a zstd call, in the form that the `zstd` crate gives.
+  fn zstd_error(code: usize) -> io::Error {
+    io::Error::other(zstd::zstd_safe::get_error_name(code))
+  }
+
+  fn with_context<T, E: From<io::Error>>(
+    slot: &'static LocalKey<Slot>, init: impl FnOnce() -> io::Result<DCtx<'static>>, src: &[u8],
+    f: impl FnOnce(Decoder<'_, &[u8]>) -> Result<T, E>,
+  ) -> Result<T, E> {
+    slot.with_borrow_mut(|ctx| {
+      let ctx = match ctx {
+        Some(ctx) => ctx,
+        empty => empty.insert(init()?),
+      };
+      ctx.reset(ResetDirective::SessionOnly).map_err(zstd_error)?;
+      f(Decoder::with_context(src, ctx))
+    })
+  }
+
+  /// The largest output that one zstd call makes. A frame with more output is
+  /// decoded as a stream.
+  const MAX_ONE_CALL: usize = 64 << 20;
+
+  thread_local! {
+    /// The output of the last frame. The thread keeps it for the next file.
+    static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+  }
+
+  /// Decodes the zstd frame `src` in one call, and runs `f` on the output.
+  ///
+  /// One call writes straight into the output buffer, so zstd needs no window
+  /// buffer, and the buffer is used again for the next file. The size in the
+  /// frame header comes from the archive, so it is only a first guess, and
+  /// the buffer never grows past `MAX_ONE_CALL`. `f` gets `None` if the
+  /// output is larger than that.
+  fn decode<T>(
+    slot: &'static LocalKey<Slot>, init: impl FnOnce() -> io::Result<DCtx<'static>>, src: &[u8],
+    f: impl FnOnce(Option<&[u8]>) -> T,
+  ) -> io::Result<T> {
+    let mut size = match zstd::zstd_safe::get_frame_content_size(src) {
+      Ok(Some(n)) => usize::try_from(n).unwrap_or(usize::MAX),
+      _ => src.len().saturating_mul(8),
+    }
+    .clamp(4096, MAX_ONE_CALL);
+    let done = slot.with_borrow_mut(|ctx| {
+      let ctx = match ctx {
+        Some(ctx) => ctx,
+        empty => empty.insert(init()?),
+      };
+      OUT.with_borrow_mut(|out| loop {
+        out.clear();
+        out.reserve_exact(size);
+        ctx.reset(ResetDirective::SessionOnly).map_err(zstd_error)?;
+        match ctx.decompress(out, src) {
+          Ok(_) => return Ok(true),
+          Err(code)
+            if zstd::zstd_safe::get_error_name(code) == "Destination buffer is too small" =>
+          {
+            if out.capacity() >= MAX_ONE_CALL {
+              out.clear();
+              return Ok(false)
+            }
+            size = (out.capacity() * 2).min(MAX_ONE_CALL)
+          }
+          Err(code) => return Err(zstd_error(code)),
+        }
+      })
+    })?;
+    Ok(OUT.with_borrow(|out| f(done.then_some(&out[..]))))
+  }
+
+  /// Decodes the zstd frame `src`, which has no dictionary, in one call.
+  pub(super) fn plain_bytes<T>(src: &[u8], f: impl FnOnce(Option<&[u8]>) -> T) -> io::Result<T> {
+    decode(&PLAIN, || Ok(DCtx::create()), src, f)
+  }
+
+  /// Decodes the zstd frame `src`, which uses the `v1` dictionary, in one call.
+  #[cfg(feature = "zstd-dict")]
+  pub(super) fn dict_bytes<T>(src: &[u8], f: impl FnOnce(Option<&[u8]>) -> T) -> io::Result<T> {
+    decode(&DICT, dict_context, src, f)
+  }
+
+  /// `dict_bytes` without the dictionary, for builds that have no dictionary.
+  #[cfg(not(feature = "zstd-dict"))]
+  pub(super) use self::plain_bytes as dict_bytes;
+
+  #[cfg(feature = "zstd-dict")]
+  fn dict_context() -> io::Result<DCtx<'static>> {
+    let mut ctx = DCtx::create();
+    ctx.ref_ddict(dict_v1().as_ddict()).map_err(zstd_error)?;
+    Ok(ctx)
+  }
+
+  /// Runs `f` with a decoder of the zstd frame `src`, which has no dictionary.
+  pub(super) fn plain<T, E: From<io::Error>>(
+    src: &[u8], f: impl FnOnce(Decoder<'_, &[u8]>) -> Result<T, E>,
+  ) -> Result<T, E> {
+    with_context(&PLAIN, || Ok(DCtx::create()), src, f)
+  }
+
+  /// Runs `f` with a decoder of the zstd frame `src`, which uses the `v1`
+  /// dictionary.
+  #[cfg(feature = "zstd-dict")]
+  pub(super) fn with_dict<T, E: From<io::Error>>(
+    src: &[u8], f: impl FnOnce(Decoder<'_, &[u8]>) -> Result<T, E>,
+  ) -> Result<T, E> {
+    with_context(&DICT, dict_context, src, f)
+  }
+
+  /// `with_dict` without the dictionary, for builds that have no dictionary.
+  #[cfg(not(feature = "zstd-dict"))]
+  pub(super) use self::plain as with_dict;
+}
 
 const COMPRESSION_ZSTD: u8 = 0;
 const COMPRESSION_LGZ: u8 = 1;
@@ -368,6 +513,18 @@ fn get_version<R: BufRead>(tarfile: &mut R) -> Result<LtarVersion, UnpackError> 
   })
 }
 
+/// Checks that the path `name` of an archive entry stays inside its base
+/// folder: it must be relative, with no `..` part.
+fn relative(name: &str) -> Result<&Path, UnpackError> {
+  use std::path::Component;
+  let path = Path::new(name);
+  if path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+    Ok(path)
+  } else {
+    Err(UnpackError::BadLtar)
+  }
+}
+
 pub fn unpack<R: BufRead + Seek>(
   basedir: &[PathBuf], mut tarfile: R, force: bool, trace_override: Option<u64>, verbose: bool,
 ) -> Result<u64, UnpackError> {
@@ -416,7 +573,7 @@ pub fn unpack<R: BufRead + Seek>(
         basedir
           .get(pathidx as usize)
           .ok_or(UnpackError::NotEnoughPaths(pathidx))?
-          .join(std::str::from_utf8(buf)?),
+          .join(relative(std::str::from_utf8(buf)?)?),
       )),
       false => None,
     })
@@ -424,7 +581,7 @@ pub fn unpack<R: BufRead + Seek>(
   let read_extra =
     |compression: u8, buf: &mut Vec<_>, tarfile: &mut R| -> Result<Vec<PathBuf>, UnpackError> {
       (0..if compression == COMPRESSION_LGZ_MODULE { 2 } else { 0 })
-        .map(|_| Ok(read_cstr_path(true, buf, tarfile)?.unwrap().unwrap()))
+        .map(|_| read_cstr_path(true, buf, tarfile)?.flatten().ok_or(UnpackError::BadLtar))
         .collect()
     };
   let trace_path =
@@ -453,8 +610,6 @@ pub fn unpack<R: BufRead + Seek>(
       Ok::<_, io::Error>(())
     }
   };
-  #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
-  let dict = zstd::dict::DecoderDictionary::copy(DICT_V1);
   let compression =
     if version < LtarVersion::V2 { COMPRESSION_HASH_PLAIN } else { tarfile.read_u8()? };
   let extra = read_extra(compression, &mut buf, &mut tarfile)?;
@@ -478,8 +633,6 @@ pub fn unpack<R: BufRead + Seek>(
         extra,
         &mut buf,
         &mut uncommitted,
-        #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
-        &dict,
       )?
     }
   }
@@ -501,8 +654,6 @@ pub fn unpack<R: BufRead + Seek>(
           extra,
           &mut buf,
           &mut uncommitted,
-          #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
-          &dict,
         )?;
       }
     } else if read_cstr(&mut buf, &mut tarfile)? {
@@ -524,12 +675,36 @@ pub fn unpack<R: BufRead + Seek>(
   }
 }
 
+/// The largest lgz data of one archive entry, after zstd. lgz stops with an
+/// error at this size. The largest in a Mathlib cache is much smaller.
+#[cfg(feature = "zstd")]
+const MAX_LGZ: u64 = 1 << 30;
+
+/// Reads a block of the archive: its length, then its bytes. The length comes
+/// from the archive, so the buffer grows with the bytes that are really there.
+fn read_block(tarfile: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<(), UnpackError> {
+  let len = tarfile.read_u64::<LE>()?;
+  buf.clear();
+  if tarfile.take(len).read_to_end(buf)? as u64 != len {
+    return Err(io::Error::from(ErrorKind::UnexpectedEof).into())
+  }
+  Ok(())
+}
+
+/// Runs `lgz::decompress`, which panics on a damaged file. The panic becomes
+/// `UnpackError::BadLtar`, so that the other files of the batch go on.
+fn lgz_decompress(
+  reader: impl io::Read, n: usize,
+) -> Result<(Vec<u8>, Vec<std::ops::Range<usize>>), UnpackError> {
+  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lgz::decompress(reader, n)))
+    .map_err(|_| UnpackError::BadLtar)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn unpack_one<R: BufRead>(
   _version: LtarVersion, tarfile: &mut R, trace_override: Option<u64>, verbose: bool,
   path: PathBuf, compression: u8, extra: Vec<PathBuf>, buf: &mut Vec<u8>,
   uncommitted: &mut Vec<StagedFile>,
-  #[cfg(all(feature = "zstd", feature = "zstd-dict"))] dict: &zstd::dict::DecoderDictionary<'_>,
 ) -> Result<(), UnpackError> {
   if verbose {
     println!("copying {}, compression = {compression}", path.display());
@@ -539,44 +714,50 @@ fn unpack_one<R: BufRead>(
   }
   match compression {
     COMPRESSION_ZSTD => {
-      buf.clear();
-      buf.resize(tarfile.read_u64::<LE>()? as usize, 0);
-      tarfile.read_exact(buf)?;
-      let reader = std::io::Cursor::new(&**buf);
-      #[cfg(feature = "zstd")]
-      let reader = zstd::stream::Decoder::new(reader)?;
-      let mut file = TempFile::new(path)?;
-      if let Some(hash) = trace_override {
-        // The depHash was stripped from this opaque trace at pack time; parse the
-        // JSON straight out of the decompression stream and splice it back in,
-        // without needing to understand the rest of the schema.
-        let mut value = serde_json::from_reader::<_, serde_json::Value>(reader)
-          .map_err(|_| UnpackError::BadLtar)?;
-        if let Some(obj) = value
-          .as_object_mut()
-          .filter(|o| o.get("schemaVersion").and_then(|v| v.as_str()) == Some(TRACE_SCHEMA_V3))
-        {
-          obj.insert("depHash".into(), serde_json::Value::String(format!("{hash:016x}")));
+      read_block(tarfile, buf)?;
+      let write = |mut reader: &mut dyn io::Read| -> Result<StagedFile, UnpackError> {
+        let mut file = TempFile::new(path)?;
+        if let Some(hash) = trace_override {
+          // The depHash was stripped from this opaque trace at pack time; parse the
+          // JSON straight out of the decompression stream and splice it back in,
+          // without needing to understand the rest of the schema.
+          let mut value = serde_json::from_reader::<_, serde_json::Value>(reader)
+            .map_err(|_| UnpackError::BadLtar)?;
+          if let Some(obj) = value
+            .as_object_mut()
+            .filter(|o| o.get("schemaVersion").and_then(|v| v.as_str()) == Some(TRACE_SCHEMA_V3))
+          {
+            obj.insert("depHash".into(), serde_json::Value::String(format!("{hash:016x}")));
+          }
+          file.write_all(&serde_json::to_vec(&value).unwrap())?;
+        } else {
+          io::copy(&mut reader, &mut *file)?;
         }
-        file.write_all(&serde_json::to_vec(&value).unwrap())?;
-      } else {
-        std::io::copy(&mut { reader }, &mut *file)?;
-      }
-      uncommitted.push(file.stage());
+        Ok(file.stage())
+      };
+      #[cfg(feature = "zstd")]
+      let file = decoder::plain_bytes(buf, |out| match out {
+        Some(mut out) => write(&mut out),
+        None => decoder::plain(buf, |mut reader| write(&mut reader)),
+      })??;
+      #[cfg(not(feature = "zstd"))]
+      let file = write(&mut &buf[..])?;
+      uncommitted.push(file);
     }
     COMPRESSION_LGZ | COMPRESSION_LGZ_MODULE => {
-      buf.clear();
-      buf.resize(tarfile.read_u64::<LE>()? as usize, 0);
-      tarfile.read_exact(buf)?;
-      let reader = std::io::Cursor::new(&**buf);
-      #[cfg(all(feature = "zstd", feature = "zstd-dict"))]
-      let reader = zstd::stream::Decoder::with_prepared_dictionary(reader, dict)?;
-      #[cfg(all(feature = "zstd", not(feature = "zstd-dict")))]
-      let reader = zstd::stream::Decoder::new(reader)?;
-      let (buf, ranges) = lgz::decompress(reader, extra.len() + 1);
+      read_block(tarfile, buf)?;
+      let n = extra.len() + 1;
+      #[cfg(feature = "zstd")]
+      let (buf, ranges) = decoder::dict_bytes(buf, |out| match out {
+        Some(out) => lgz_decompress(out, n),
+        // lgz keeps all of its output in memory, so put a limit on its input.
+        None => decoder::with_dict(buf, |reader| lgz_decompress(reader.take(MAX_LGZ), n)),
+      })??;
+      #[cfg(not(feature = "zstd"))]
+      let (buf, ranges) = lgz_decompress(&buf[..], n)?;
       for (r, path) in ranges.into_iter().zip([path].into_iter().chain(extra)) {
         let mut file = TempFile::new(path)?;
-        file.write_all(&buf[r])?;
+        file.write_all(buf.get(r).ok_or(UnpackError::BadLtar)?)?;
         uncommitted.push(file.stage());
       }
     }
@@ -676,7 +857,7 @@ fn skip_one<R: BufRead + Seek>(
     }
     compression => return Err(UnpackError::UnsupportedCompression(compression)),
   };
-  tarfile.seek_relative(len.try_into().unwrap())?;
+  tarfile.seek_relative(len.try_into().map_err(|_| UnpackError::BadLtar)?)?;
   Ok(())
 }
 
@@ -816,69 +997,89 @@ pub fn pack(
       }
       Arg::File(f, m) => (f, m),
     };
-    if version >= LtarVersion::V3 {
-      tarfile.write_u8(idx)?;
-    } else {
-      assert!(idx == 0);
-    }
-    tarfile.write_all(file.as_bytes())?;
-    tarfile.write_u8(0)?;
-    let path = basedirs.get(idx as usize).expect("not enough parent paths").join(file);
+    let open = |(idx, file): &(u8, String)| -> io::Result<(PathBuf, Mmap)> {
+      let path = basedirs.get(*idx as usize).expect("not enough parent paths").join(file);
+      let mmap = unsafe { Mmap::map(&File::open(&path)?)? };
+      Ok((path, mmap))
+    };
+    let (path, mmap) = open(&(idx, file.clone()))?;
+    let module = match module {
+      Some([f2, f3]) => Some([(open(&f2)?, f2), (open(&f3)?, f3)]),
+      None => None,
+    };
+    let is_olean = path.extension().is_some_and(|x| x == "olean");
+    // Files that `lgz` cannot handle (such as `.olean`s with closures) are packed one by one.
+    let use_lgz = is_olean
+      && mmap.get(..5) == Some(b"olean")
+      && lgz::is_supported(&mmap)
+      && module.iter().flatten().all(|((_, mmap), _)| lgz::is_supported(mmap));
+    write_entry_name(&mut tarfile, version, idx, &file)?;
     if verbose {
       println!("compressing {}", path.display());
     }
-    let is_olean = path.extension().is_some_and(|x| x == "olean");
-    let mmap = unsafe { Mmap::map(&File::open(&path)?)? };
-    if is_olean && mmap.get(..5) == Some(b"olean") {
-      let mut buf = vec![];
+    if use_lgz {
       tarfile.write_u8(if module.is_some() { COMPRESSION_LGZ_MODULE } else { COMPRESSION_LGZ })?;
-      let (server, private);
-      let mmaps: &[&[u8]] = if let Some([f2, f3]) = module {
-        let mut f = |(idx, file): (u8, String)| -> io::Result<_> {
-          if version >= LtarVersion::V3 {
-            tarfile.write_u8(idx)?;
-          } else {
-            assert!(idx == 0);
-          }
-          tarfile.write_all(file.as_bytes())?;
-          tarfile.write_u8(0)?;
-          let path = basedirs.get(idx as usize).expect("not enough parent paths").join(file);
-          if verbose {
-            println!("          + {}", path.display());
-          }
-          Ok(unsafe { Mmap::map(&File::open(path)?)? })
-        };
-        (server, private) = (f(f2)?, f(f3)?);
-        &[&mmap, &server, &private]
-      } else {
-        &[&mmap]
-      };
+      let mut mmaps: Vec<&[u8]> = vec![&mmap];
+      for ((path, mmap), (idx, file)) in module.iter().flatten() {
+        write_entry_name(&mut tarfile, version, *idx, file)?;
+        if verbose {
+          println!("          + {}", path.display());
+        }
+        mmaps.push(mmap);
+      }
+      let mut buf = vec![];
       #[cfg(feature = "zstd")]
       {
         #[cfg(feature = "zstd-dict")]
         let mut enc = zstd::stream::Encoder::with_prepared_dictionary(&mut buf, &dict_v1)?;
         #[cfg(not(feature = "zstd-dict"))]
         let mut enc = zstd::stream::Encoder::new(&mut buf, COMPRESSION_LEVEL)?;
-        lgz::compress(mmaps, &mut enc);
+        lgz::compress(&mmaps, &mut enc);
         enc.finish()?;
       }
       #[cfg(not(feature = "zstd"))]
-      lgz::compress(mmaps, &mut buf);
+      lgz::compress(&mmaps, &mut buf);
       tarfile.write_u64::<LE>(buf.len() as u64)?;
       tarfile.write_all(&buf)?;
-    } else if let Some(n) = (|| {
-      if mmap.len() > 20 {
-        return None
-      }
-      std::str::from_utf8(&mmap).ok()?.parse::<u64>().ok()
-    })() {
-      tarfile.write_u8(COMPRESSION_HASH_PLAIN)?;
-      tarfile.write_u64::<LE>(n)?;
     } else {
-      pack_zstd(&mmap, &mut tarfile)?;
+      pack_other(&mmap, &mut tarfile)?;
+      for ((path, mmap), (idx, file)) in module.iter().flatten() {
+        write_entry_name(&mut tarfile, version, *idx, file)?;
+        if verbose {
+          println!("compressing {}", path.display());
+        }
+        pack_other(mmap, &mut tarfile)?;
+      }
     }
   }
   Ok(())
+}
+
+fn write_entry_name(
+  tarfile: &mut impl Write, version: LtarVersion, idx: u8, file: &str,
+) -> io::Result<()> {
+  if version >= LtarVersion::V3 {
+    tarfile.write_u8(idx)?;
+  } else {
+    assert!(idx == 0);
+  }
+  tarfile.write_all(file.as_bytes())?;
+  tarfile.write_u8(0)
+}
+
+/// Packs a file that is not compressed with `lgz`.
+fn pack_other(data: &[u8], tarfile: &mut impl Write) -> io::Result<()> {
+  if let Some(n) = (|| {
+    if data.len() > 20 {
+      return None
+    }
+    std::str::from_utf8(data).ok()?.parse::<u64>().ok()
+  })() {
+    tarfile.write_u8(COMPRESSION_HASH_PLAIN)?;
+    tarfile.write_u64::<LE>(n)
+  } else {
+    pack_zstd(data, tarfile)
+  }
 }
 
 fn pack_zstd(data: &[u8], tarfile: &mut impl Write) -> io::Result<()> {

@@ -42,6 +42,8 @@ enum OLeanVersion {
   V0,
   V1,
   V2,
+  V4,
+  V5,
 }
 
 #[repr(C, align(8))]
@@ -122,7 +124,7 @@ fn parse_as_v0(olean: &[u8]) -> (Header, &[u8]) {
   assert_eq!(&header.magic, b"oleanfile!!!!!!!");
   let base = header.base.get();
   let offset = base + size_of::<HeaderV0>() as u64;
-  let cfg = Config { use_gmp: use_gmp(false) };
+  let cfg = Config { use_gmp: use_gmp(false), expr_hash_v2: false };
   let lean_version = LeanVersion::UNKNOWN;
   let vheader = VHeader { lean_version, githash: [0; 40] };
   (Header { cfg, vheader, base, root: header.root.get(), offset }, rest)
@@ -177,7 +179,7 @@ fn parse_as_v1(olean: &[u8]) -> (Header, &[u8]) {
   let offset = base + size_of::<HeaderV1>() as u64;
   let mut githash = [0; 40];
   githash.copy_from_slice(&header.githash);
-  let cfg = Config { use_gmp: use_gmp(mac_v1_use_gmp(&header.githash)) };
+  let cfg = Config { use_gmp: use_gmp(mac_v1_use_gmp(&header.githash)), expr_hash_v2: false };
   let lean_version = LeanVersion::UNKNOWN;
   let vheader = VHeader { lean_version, githash };
   (Header { cfg, vheader, base, root: header.root.get(), offset }, rest)
@@ -204,22 +206,90 @@ fn parse_as_v2(olean: &[u8]) -> (Header, &[u8]) {
   let offset = base + size_of::<HeaderV2>() as u64;
   let mut githash = [0; 40];
   githash.copy_from_slice(&header.githash);
-  let cfg = Config { use_gmp: header.flags != 0 };
+  let cfg = Config { use_gmp: header.flags != 0, expr_hash_v2: false };
   let lean_version = LeanVersion::parse(&header.lean_version);
   let vheader = VHeader { lean_version, githash };
   (Header { cfg, vheader, base, root: header.root.get(), offset }, rest)
 }
 
-fn sniff_olean_version(olean: &[u8]) -> OLeanVersion {
+/// Since version 4 (Lean 4.37), the compacted data is preceded by its size and followed by
+/// sections that record closures. `compress` supports only files without closures, where
+/// these sections are 8 zero bytes: no closure offsets and no libraries.
+#[repr(C, align(8))]
+#[derive(KnownLayout, Immutable, FromBytes)]
+struct HeaderV4 {
+  magic: [u8; 5],
+  version: u8,
+  flags: u8,
+  lean_version: [u8; 33],
+  githash: [u8; 40],
+  base: U64<ZLE>,
+  data_size: U64<ZLE>,
+  root: U64<ZLE>,
+}
+
+/// The bytes following the compacted data in a version 4 or 5 `.olean` without closures.
+const V4_TRAILER: [u8; 8] = [0; 8];
+
+/// The objects of a version 4 or 5 `.olean` (after the root pointer), if it has no closures.
+fn v4_objects(olean: &[u8]) -> Option<&[u8]> {
+  let (header, rest) = Ref::<_, HeaderV4>::from_prefix(olean).ok()?;
+  let data_size = usize::try_from(header.data_size.get()).ok()?;
+  let objects_size = data_size.checked_sub(size_of::<u64>())?;
+  let (objects, trailer) = rest.split_at_checked(objects_size)?;
+  (trailer == V4_TRAILER).then_some(objects)
+}
+
+/// Version 5 (lean4#16240) has the layout of version 4 but no GMP numbers: big numbers are
+/// ordinary scalar arrays, and the flags are always 0.
+fn parse_as_v4(olean: &[u8]) -> (Header, &[u8]) {
+  let (header, _) = Ref::<_, HeaderV4>::from_prefix(olean).expect("bad header");
+  assert_eq!(&header.magic, b"olean");
+  match header.version {
+    4 => assert_eq!(header.flags & !1, 0),
+    5 => assert_eq!(header.flags, 0),
+    v => panic!("unexpected olean version: {v}"),
+  }
+  let rest = v4_objects(olean).expect("unsupported .olean: contains closures");
+  let base = header.base.get();
+  let offset = base + size_of::<HeaderV4>() as u64;
+  let mut githash = [0; 40];
+  githash.copy_from_slice(&header.githash);
+  let cfg = Config { use_gmp: header.flags != 0, expr_hash_v2: true };
+  let lean_version = LeanVersion::parse(&header.lean_version);
+  let vheader = VHeader { lean_version, githash };
+  (Header { cfg, vheader, base, root: header.root.get(), offset }, rest)
+}
+
+fn try_sniff_olean_version(olean: &[u8]) -> Option<OLeanVersion> {
   if Ref::<_, HeaderV0>::from_prefix(olean)
     .is_ok_and(|(header, _)| header.magic == *b"oleanfile!!!!!!!")
   {
-    return OLeanVersion::V0
+    return Some(OLeanVersion::V0)
   }
-  match Ref::<_, HeaderV1>::from_prefix(olean).expect("bad header").0.version {
-    1 => OLeanVersion::V1,
-    2 => OLeanVersion::V2,
-    v => panic!("unexpected olean version: {v}"),
+  match Ref::<_, HeaderV1>::from_prefix(olean).ok()?.0.version {
+    1 => Some(OLeanVersion::V1),
+    2 => Some(OLeanVersion::V2),
+    4 => Some(OLeanVersion::V4),
+    5 => Some(OLeanVersion::V5),
+    _ => None,
+  }
+}
+
+fn sniff_olean_version(olean: &[u8]) -> OLeanVersion {
+  try_sniff_olean_version(olean).unwrap_or_else(|| {
+    let version = Ref::<_, HeaderV1>::from_prefix(olean).expect("bad header").0.version;
+    panic!("unexpected olean version: {version}")
+  })
+}
+
+/// Whether `compress` can handle this `.olean`: it must have a known version and, since
+/// version 4, contain no closures.
+pub fn is_supported(olean: &[u8]) -> bool {
+  match try_sniff_olean_version(olean) {
+    None => false,
+    Some(OLeanVersion::V4 | OLeanVersion::V5) => v4_objects(olean).is_some(),
+    Some(_) => true,
   }
 }
 
@@ -228,12 +298,15 @@ fn parse_olean_header(version: OLeanVersion, olean: &[u8]) -> (Header, &[u8]) {
     OLeanVersion::V0 => parse_as_v0(olean),
     OLeanVersion::V1 => parse_as_v1(olean),
     OLeanVersion::V2 => parse_as_v2(olean),
+    OLeanVersion::V4 | OLeanVersion::V5 => parse_as_v4(olean),
   }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Config {
   use_gmp: bool,
+  /// Whether `Expr` data uses the hashes introduced in Lean 4.37 (leanprover/lean4#16107).
+  expr_hash_v2: bool,
 }
 
 pub fn compress(oleans: &[&[u8]], outfile: impl Write) {
@@ -307,8 +380,14 @@ pub fn compress(oleans: &[&[u8]], outfile: impl Write) {
       w.file.write_u64::<LE>(olean.len() as u64).unwrap();
       w.file.write_all(&githash).unwrap();
     }
-    OLeanVersion::V2 => {
-      w.file.write_all(&MAGIC2).unwrap();
+    OLeanVersion::V2 | OLeanVersion::V4 | OLeanVersion::V5 => {
+      w.file
+        .write_all(match version {
+          OLeanVersion::V4 => &MAGIC3,
+          OLeanVersion::V5 => &MAGIC4,
+          _ => &MAGIC2,
+        })
+        .unwrap();
       w.file.write_u32::<LE>((base >> 16) as u32).unwrap();
       w.file.write_u64::<LE>(end - base).unwrap();
       w.file.write_all(&githash).unwrap();
@@ -497,6 +576,9 @@ pub const NAME_ANON_HASH: u64 = 1723;
 pub(crate) const MAGIC0: [u8; 4] = *b"LGZ!";
 pub(crate) const MAGIC1: [u8; 4] = *b"LGZ1";
 pub(crate) const MAGIC2: [u8; 4] = *b"LGZ2";
+pub(crate) const MAGIC3: [u8; 4] = *b"LGZ3";
+/// As `MAGIC3`, for version 5 `.olean` files.
+pub(crate) const MAGIC4: [u8; 4] = *b"LGZ4";
 
 // These are valid in normal and exprish mode
 pub(crate) const UINT0: u8 = 0xd0;
@@ -528,7 +610,7 @@ pub(crate) const SIZED_STRING: u8 = 0xb0;
 
 // only valid in exprish mode
 pub(crate) mod exprish {
-  use super::mix_hash;
+  use super::{mix_hash, mix_hash32};
 
   pub(crate) const NORMAL: u8 = 0x20;
 
@@ -611,36 +693,53 @@ pub(crate) mod exprish {
   pub(crate) const fn expr_mvar_data(hash: u64) -> u64 {
     pack_expr_data(mix_hash(17, mix_hash(0, hash)), 0, 0, 2)
   }
-  pub(crate) const fn expr_mdata_data(data: u64) -> u64 {
+  // The functions taking `v2` compute the hashes introduced in Lean 4.37 (leanprover/lean4#16107)
+  // if it is set, and the older ones otherwise.
+  pub(crate) const fn expr_mdata_data(v2: bool, data: u64) -> u64 {
     let (h, bvars, depth, bits) = unpack_expr_data(data);
-    let h = mix_hash(depth as u64 + 1, h);
+    let h = if v2 { mix_hash32(19, h as u32) as u64 } else { mix_hash(depth as u64 + 1, h) };
     pack_expr_data(h, bvars, depth.saturating_add(1), bits)
   }
-  pub(crate) const fn expr_proj_data(hash1: u64, num2: u64, data3: u64) -> u64 {
+  pub(crate) const fn expr_proj_data(v2: bool, hash1: u64, num2: u64, data3: u64) -> u64 {
     let (h, bvars, depth, bits) = unpack_expr_data(data3);
-    let h = mix_hash(depth as u64 + 1, mix_hash(hash1, mix_hash(num2, h)));
+    let h = if v2 {
+      mix_hash32(mix_hash(23, mix_hash(hash1, num2)) as u32, h as u32) as u64
+    } else {
+      mix_hash(depth as u64 + 1, mix_hash(hash1, mix_hash(num2, h)))
+    };
     pack_expr_data(h, bvars, depth.saturating_add(1), bits)
   }
-  pub(crate) fn expr_app_data(data1: u64, data2: u64) -> u64 {
+  pub(crate) fn expr_app_data(v2: bool, data1: u64, data2: u64) -> u64 {
     let (_, bvars1, depth1, bits1) = unpack_expr_data(data1);
     let (_, bvars2, depth2, bits2) = unpack_expr_data(data2);
     let depth = depth1.max(depth2).saturating_add(1);
-    pack_expr_data(mix_hash(data1, data2), bvars1.max(bvars2), depth, bits1 | bits2)
+    let h = if v2 { mix_hash32(data1 as u32, data2 as u32) as u64 } else { mix_hash(data1, data2) };
+    pack_expr_data(h, bvars1.max(bvars2), depth, bits1 | bits2)
   }
-  pub(crate) fn expr_binder_data(data1: u64, data2: u64) -> u64 {
+  pub(crate) fn expr_binder_data(v2: bool, forall: bool, data1: u64, data2: u64) -> u64 {
     let (h1, bvars1, depth1, bits1) = unpack_expr_data(data1);
     let (h2, bvars2, depth2, bits2) = unpack_expr_data(data2);
     let depth = depth1.max(depth2);
-    let h = mix_hash(depth as u64 + 1, mix_hash(h1, h2));
+    let h = if v2 {
+      let salt = if forall { 31 } else { 29 };
+      mix_hash32(mix_hash32(salt, h1 as u32), h2 as u32) as u64
+    } else {
+      mix_hash(depth as u64 + 1, mix_hash(h1, h2))
+    };
     let bvars = bvars1.max(bvars2.saturating_sub(1));
     pack_expr_data(h, bvars, depth.saturating_add(1), bits1 | bits2)
   }
-  pub(crate) fn expr_let_data(data1: u64, data2: u64, data3: u64) -> u64 {
+  pub(crate) fn expr_let_data(v2: bool, non_dep: bool, data1: u64, data2: u64, data3: u64) -> u64 {
     let (h1, bvars1, depth1, bits1) = unpack_expr_data(data1);
     let (h2, bvars2, depth2, bits2) = unpack_expr_data(data2);
     let (h3, bvars3, depth3, bits3) = unpack_expr_data(data3);
     let depth = depth1.max(depth2).max(depth3);
-    let h = mix_hash(depth as u64 + 1, mix_hash(h1, mix_hash(h2, h3)));
+    let h = if v2 {
+      let salt = if non_dep { 41 } else { 37 };
+      mix_hash32(mix_hash32(mix_hash32(salt, h1 as u32), h2 as u32), h3 as u32) as u64
+    } else {
+      mix_hash(depth as u64 + 1, mix_hash(h1, mix_hash(h2, h3)))
+    };
     let bvars = bvars1.max(bvars2).max(bvars3.saturating_sub(1));
     pack_expr_data(h, bvars, depth.saturating_add(1), bits1 | bits2 | bits3)
   }
@@ -682,6 +781,17 @@ pub const fn mix_hash(mut h: u64, mut k: u64) -> u64 {
   h ^= k;
   h = h.wrapping_mul(m);
   h
+}
+
+/// `lean_uint32_mix_hash`: the block step of `MurmurHash3_x86_32`, except that the rotation of `k`
+/// is replaced with `k ^= k >> 15`.
+pub const fn mix_hash32(mut h: u32, mut k: u32) -> u32 {
+  k = k.wrapping_mul(0xcc9e2d51);
+  k ^= k >> 15;
+  k = k.wrapping_mul(0x1b873593);
+  h ^= k;
+  h = h.rotate_left(13);
+  h.wrapping_mul(5).wrapping_add(0xe6546b64)
 }
 
 pub fn str_hash(bytes: &[u8]) -> u64 {
@@ -955,7 +1065,9 @@ impl<W: Write> LgzWriter<'_, W> {
           let (ptr2, pos) = parse_u64(self.buf, pos);
           let Some(data1) = get_expr_data(self.buf, self.offset, ptr1) else { break };
           let Some(data2) = get_expr_data(self.buf, self.offset, ptr2) else { break };
-          if exprish::expr_app_data(data1, data2) == parse_u64(self.buf, pos).0 {
+          if exprish::expr_app_data(self.cfg.expr_hash_v2, data1, data2)
+            == parse_u64(self.buf, pos).0
+          {
             ptr = Some(ptr1);
             stack.push(ptr2);
             if ptr1 & 1 == 0 && !self.is_reused(ptr1) {
@@ -968,7 +1080,7 @@ impl<W: Write> LgzWriter<'_, W> {
           #[cfg(feature = "debug")]
           panic!(
             "{_p0}: failed app data: {data1:x} + {data2:x} = {:x} != {:x}",
-            exprish::expr_app_data(data1, data2),
+            exprish::expr_app_data(self.cfg.expr_hash_v2, data1, data2),
             parse_u64(self.buf, pos).0,
           )
         }
@@ -1166,7 +1278,9 @@ impl<W: Write> LgzWriter<'_, W> {
         let (bi, _) = parse_u64(self.buf, pos);
         let data1 = get_expr_data(self.buf, self.offset, ty)?;
         let data2 = get_expr_data(self.buf, self.offset, body)?;
-        if exprish::expr_binder_data(data1, data2) == data && bi & !3 == 0 {
+        if exprish::expr_binder_data(self.cfg.expr_hash_v2, ctor == 7, data1, data2) == data
+          && bi & !3 == 0
+        {
           self.write_op(mode, LgzMode::Exprish, (ctor << 2) + bi as u8);
           self.write_obj(name, LgzMode::Exprish);
           self.write_obj(ty, LgzMode::Exprish);
@@ -1176,7 +1290,7 @@ impl<W: Write> LgzWriter<'_, W> {
         #[cfg(feature = "debug")]
         panic!(
           "{_p0}: failed binder data: {data1:x} + {data2:x} = {:x} != {data:x}",
-          exprish::expr_binder_data(data1, data2),
+          exprish::expr_binder_data(self.cfg.expr_hash_v2, ctor == 7, data1, data2),
         )
       }
       (8, 4, 2) => {
@@ -1188,6 +1302,8 @@ impl<W: Write> LgzWriter<'_, W> {
         let (data, pos) = parse_u64(self.buf, pos);
         let (non_dep, _) = parse_u64(self.buf, pos);
         if exprish::expr_let_data(
+          self.cfg.expr_hash_v2,
+          non_dep == 1,
           get_expr_data(self.buf, self.offset, ty)?,
           get_expr_data(self.buf, self.offset, value)?,
           get_expr_data(self.buf, self.offset, body)?,
@@ -1223,8 +1339,10 @@ impl<W: Write> LgzWriter<'_, W> {
         // Expr.mdata
         let (ptr1, pos) = parse_u64(self.buf, pos);
         let (ptr2, pos) = parse_u64(self.buf, pos);
-        if exprish::expr_mdata_data(get_expr_data(self.buf, self.offset, ptr2)?)
-          == parse_u64(self.buf, pos).0
+        if exprish::expr_mdata_data(
+          self.cfg.expr_hash_v2,
+          get_expr_data(self.buf, self.offset, ptr2)?,
+        ) == parse_u64(self.buf, pos).0
         {
           self.write_op(mode, LgzMode::Exprish, exprish::EXPR_MDATA);
           self.write_obj(ptr1, LgzMode::Normal);
@@ -1238,6 +1356,7 @@ impl<W: Write> LgzWriter<'_, W> {
         let (ptr2, pos) = parse_u64(self.buf, pos);
         let (ptr3, pos) = parse_u64(self.buf, pos);
         if exprish::expr_proj_data(
+          self.cfg.expr_hash_v2,
           get_name_hash(self.buf, self.offset, ptr1)?,
           get_num_hash(self.cfg, self.buf, self.offset, ptr2)?,
           get_expr_data(self.buf, self.offset, ptr3)?,
@@ -1405,25 +1524,34 @@ impl<W: Write> LgzWriter<'_, W> {
   }
 }
 
+#[derive(PartialEq, Eq)]
 enum LgzVersion {
   V0,
   V1,
   V2,
+  V3,
+  V4,
 }
 
 pub fn decompress(mut infile: impl Read, mut n: usize) -> (Vec<u8>, Vec<Range<usize>>) {
   let mut magic = [0u8; 4];
   infile.read_exact(&mut magic).unwrap();
   let version = match magic {
+    MAGIC4 => LgzVersion::V4,
+    MAGIC3 => LgzVersion::V3,
     MAGIC2 => LgzVersion::V2,
     MAGIC1 => LgzVersion::V1,
     MAGIC0 => LgzVersion::V0,
     _ => panic!("unrecognized LGZ version"),
   };
+  // Version 3 and 4 archives hold version 4 and 5 `.olean` files, which share their layout.
+  let v4_layout = matches!(version, LgzVersion::V3 | LgzVersion::V4);
   let base = (infile.read_u32::<LE>().unwrap() as u64) << 16;
   let mut w = LgzDecompressor {
-    cfg: Config { use_gmp: use_gmp(false) },
-    buf: Vec::with_capacity(infile.read_u64::<LE>().unwrap() as usize),
+    cfg: Config { use_gmp: use_gmp(false), expr_hash_v2: v4_layout },
+    // The size comes from the file, so it is only a hint. Reserve at most
+    // 64 MiB from it; a larger output grows the buffer as it is written.
+    buf: Vec::with_capacity((infile.read_u64::<LE>().unwrap() as usize).min(64 << 20)),
     file: WithPosition { r: infile, pos: 8 },
     offset: base,
     // depth: 0,
@@ -1444,9 +1572,13 @@ pub fn decompress(mut infile: impl Read, mut n: usize) -> (Vec<u8>, Vec<Range<us
       w.buf.extend_from_slice(&githash_in);
       w.buf.extend_from_slice(&[0; 2]);
     }
-    LgzVersion::V2 => {
+    LgzVersion::V2 | LgzVersion::V3 | LgzVersion::V4 => {
       w.buf.extend_from_slice(b"olean");
-      w.buf.push(2);
+      w.buf.push(match version {
+        LgzVersion::V3 => 4,
+        LgzVersion::V4 => 5,
+        _ => 2,
+      });
       let mut githash_in = [0; 40];
       w.file.read_exact(&mut githash_in).unwrap();
       let flags = w.file.read_u8().unwrap();
@@ -1469,6 +1601,10 @@ pub fn decompress(mut infile: impl Read, mut n: usize) -> (Vec<u8>, Vec<Range<us
   }
   let base_pos = w.buf.len();
   w.buf.write_u64::<LE>(base).unwrap();
+  let data_size_pos = w.buf.len();
+  if v4_layout {
+    w.buf.write_u64::<LE>(0).unwrap(); // fixed below
+  }
   let fixup_pos = w.buf.len();
   w.buf.write_u64::<LE>(0).unwrap(); // fixed below
   let header_size = w.buf.len();
@@ -1477,6 +1613,11 @@ pub fn decompress(mut infile: impl Read, mut n: usize) -> (Vec<u8>, Vec<Range<us
   loop {
     let root = w.write_obj();
     LE::write_u64(&mut w.buf[(extra + fixup_pos)..], root);
+    if v4_layout {
+      let data_size = (w.buf.len() - (extra + fixup_pos)) as u64;
+      LE::write_u64(&mut w.buf[(extra + data_size_pos)..], data_size);
+      w.buf.extend_from_slice(&V4_TRAILER);
+    }
     ranges.push(extra..w.buf.len());
     n -= 1;
     if n == 0 {
@@ -1551,9 +1692,16 @@ impl<R: Read> LgzDecompressor<R> {
     pos
   }
 
+  /// Reads `size` bytes into `self.temp`. The size comes from the file, so
+  /// the buffer grows only with the bytes that are really there.
+  fn read_temp(&mut self, size: usize) {
+    self.temp.clear();
+    let n = (&mut self.file).take(size as u64).read_to_end(&mut self.temp).unwrap();
+    assert_eq!(n, size, "unexpected end of the lgz data");
+  }
+
   fn copy(&mut self, size: usize, size_padded: usize) {
-    self.temp.resize(size, 0);
-    self.file.read_exact(&mut self.temp).unwrap();
+    self.read_temp(size);
     self.temp.resize(size_padded, 0);
     self.buf.write_all(&self.temp).unwrap();
   }
@@ -1637,8 +1785,7 @@ impl<R: Read> LgzDecompressor<R> {
   fn write_sized_str(&mut self) -> u64 {
     let tag = self.file.read_u8().unwrap();
     let size = self.read_i64(tag) as usize;
-    self.temp.resize(size, 0);
-    self.file.read_exact(&mut self.temp).unwrap();
+    self.read_temp(size);
     let len = self.temp.iter().filter(|&&c| c & 0xC0 != 0x80).count();
     self.temp.push(0);
     self.write_str_obj(len as u64)
@@ -1800,6 +1947,7 @@ impl<R: Read> LgzDecompressor<R> {
         self.write_u64(ptr1);
         self.write_u64(ptr2);
         self.write_u64(exprish::expr_mdata_data(
+          self.cfg.expr_hash_v2,
           get_expr_data(&self.buf, self.offset, ptr2).unwrap(),
         ));
         pos
@@ -1813,6 +1961,7 @@ impl<R: Read> LgzDecompressor<R> {
         self.write_u64(ptr2);
         self.write_u64(ptr3);
         self.write_u64(exprish::expr_proj_data(
+          self.cfg.expr_hash_v2,
           get_name_hash(&self.buf, self.offset, ptr1).unwrap(),
           get_num_hash(self.cfg, &self.buf, self.offset, ptr2).unwrap(),
           get_expr_data(&self.buf, self.offset, ptr3).unwrap(),
@@ -1830,6 +1979,8 @@ impl<R: Read> LgzDecompressor<R> {
         self.write_u64(value);
         self.write_u64(body);
         self.write_u64(exprish::expr_let_data(
+          self.cfg.expr_hash_v2,
+          tag & 1 == 1,
           get_expr_data(&self.buf, self.offset, ty).unwrap(),
           get_expr_data(&self.buf, self.offset, value).unwrap(),
           get_expr_data(&self.buf, self.offset, body).unwrap(),
@@ -1846,6 +1997,8 @@ impl<R: Read> LgzDecompressor<R> {
         self.write_u64(ty);
         self.write_u64(body);
         self.write_u64(exprish::expr_binder_data(
+          self.cfg.expr_hash_v2,
+          tag >> 2 == 7,
           get_expr_data(&self.buf, self.offset, ty).unwrap(),
           get_expr_data(&self.buf, self.offset, body).unwrap(),
         ));
@@ -1860,7 +2013,7 @@ impl<R: Read> LgzDecompressor<R> {
           let ptr2 = self.write_exprish();
           let pos2 = self.write_ctor_header(5, 2, 1);
           let data2 = get_expr_data(&self.buf, self.offset, ptr2).unwrap();
-          data = exprish::expr_app_data(data, data2);
+          data = exprish::expr_app_data(self.cfg.expr_hash_v2, data, data2);
           // println!(
           //   "{:d$}{:x}: app[{d}]({:x}) {:x?}",
           //   "",
@@ -1893,7 +2046,7 @@ impl<R: Read> LgzDecompressor<R> {
           let ptr2 = self.write_exprish();
           let pos2 = self.write_ctor_header(5, 2, 1);
           let data2 = get_expr_data(&self.buf, self.offset, ptr2).unwrap();
-          data = exprish::expr_app_data(data, data2);
+          data = exprish::expr_app_data(self.cfg.expr_hash_v2, data, data2);
           // println!(
           //   "{:d$}{:x}: app[{d}]({:x}) {:x?}",
           //   "",
@@ -2005,8 +2158,7 @@ impl<R: Read> LgzDecompressor<R> {
           self.write_u64(self.pos() + 8);
           self.copy(size, size);
         } else {
-          self.temp.resize(size, 0);
-          self.file.read_exact(&mut self.temp).unwrap();
+          self.read_temp(size);
           let mut size2 = size >> 2;
           if self.temp[size - 4..] == [0; 4] {
             size2 -= 1
