@@ -10,7 +10,23 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+/// The stack size of the threads that pack and unpack.  `lgz` recurses once
+/// per object along a chain of objects that point to each other, such as the
+/// cells of a linked list, at about 256 bytes per object, so the default
+/// stacks overflow on a list of some ten thousand elements.  The size is only
+/// reserved, and the system commits the pages when they are first used.
+const STACK_SIZE: usize = 1 << 30;
+
 fn main() {
+  // The stack size of the main thread is fixed by the system (`ulimit -s`, or
+  // 1 MiB on Windows), so do all the work in a thread of our own.
+  let thread = std::thread::Builder::new().stack_size(STACK_SIZE).spawn(run).unwrap();
+  if let Err(e) = thread.join() {
+    std::panic::resume_unwind(e)
+  }
+}
+
+fn run() {
   let help = || {
     eprintln!(
       "leantar {} lean (de)compression utility\
@@ -68,6 +84,7 @@ fn main() {
   let mut delete_corrupted = false;
   let mut include_hash = true;
   let mut basedirs = vec![];
+  let mut jobs = None;
   let mut args = std::env::args();
   args.next();
   let mut args = args.peekable();
@@ -99,12 +116,13 @@ fn main() {
       }
       "--jobs" => {
         args.next();
-        let jobs = args
-          .next()
-          .unwrap_or_else(|| help_err("--jobs missing argument"))
-          .parse::<usize>()
-          .unwrap();
-        ThreadPoolBuilder::new().num_threads(jobs).build_global().unwrap();
+        jobs = Some(
+          args
+            .next()
+            .unwrap_or_else(|| help_err("--jobs missing argument"))
+            .parse::<usize>()
+            .unwrap(),
+        );
       }
       "-d" | "-x" => {
         do_decompress = true;
@@ -203,6 +221,16 @@ fn main() {
       }
     }
 
+    // No more threads than files, so as not to reserve stacks for nothing
+    let jobs = jobs
+      .filter(|&jobs| jobs != 0)
+      .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
+      .unwrap_or(1);
+    ThreadPoolBuilder::new()
+      .num_threads(jobs.min(args_vec.len()).max(1))
+      .stack_size(STACK_SIZE)
+      .build_global()
+      .unwrap();
     let mut error = AtomicBool::new(false);
     let fail = || error.store(true, std::sync::atomic::Ordering::Relaxed);
     args_vec.into_par_iter().for_each(|Arg { base, file, hash }| {
