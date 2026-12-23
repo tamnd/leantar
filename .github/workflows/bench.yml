@@ -1,0 +1,97 @@
+name: Unpack bench
+
+# Throwaway, not for merge. Times the unpack of the Mathlib cache of Lean
+# v4.37.1 with the toolchain's leantar and with the fork (glibc and musl).
+on:
+  push:
+    branches: [fast-bench]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  time:
+    name: Time ${{ matrix.arch }} ${{ matrix.disk }}
+    runs-on: ${{ matrix.arch == 'arm' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, arm]
+        disk: [disk, tmpfs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the fork for glibc and musl
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q musl-tools > /dev/null
+          m=$(uname -m)
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --target "$m-unknown-linux-gnu" --target "$m-unknown-linux-musl"
+          cargo "+${RUST_VERSION}" build --release --locked --target "$m-unknown-linux-gnu" --bin leantar
+          env "CC_${m}_unknown_linux_musl=musl-gcc" cargo "+${RUST_VERSION}" build --release --locked --target "$m-unknown-linux-musl" --bin leantar
+          for l in gnu musl; do
+            f=target/$m-unknown-linux-$l/release/leantar
+            echo "$l: $("$f" --version), $(file -b "$f" | cut -d, -f1-5)"
+            echo "${l^^}=$PWD/$f" >> "$GITHUB_ENV"
+          done
+      - name: Get Mathlib v4.37.1
+        run: git clone --quiet --depth 1 --branch v4.37.1 https://github.com/leanprover-community/mathlib4 "$RUNNER_TEMP/mathlib"
+      - uses: tamnd/setup-zan@109d7797ef0da8b72a27ca7504f79cd29bc853a1 # v1.2.0
+        with:
+          working-directory: ${{ runner.temp }}/mathlib
+          mathlib-cache: "false"
+          cache: "false"
+      - name: Capture needed and full
+        run: |
+          set -euo pipefail
+          # The imports of test/mathlib of setup-zan.
+          ci/capture.sh "$RUNNER_TEMP/mathlib" "$RUNNER_TEMP/cap-needed" \
+            Mathlib.Analysis.SpecialFunctions.Pow.Real Mathlib.Data.Finset.Card \
+            Mathlib.Data.Nat.Prime.Basic Mathlib.Data.Real.Basic \
+            Mathlib.LinearAlgebra.Matrix.Determinant.Basic Mathlib.Tactic.Linarith \
+            Mathlib.Tactic.Ring Mathlib.Topology.Basic
+          ci/capture.sh "$RUNNER_TEMP/mathlib" "$RUNNER_TEMP/cap-full"
+          rm -rf "$RUNNER_TEMP/mathlib/.lake/build" "$RUNNER_TEMP"/mathlib/.lake/packages/*/.lake/build
+          tc=$(find ~/.cache/zan/toolchains-v1 -path '*/bin/leantar.real' | head -1)
+          echo "tc: $("$tc" --version), $(file -b "$tc" | cut -d, -f1-5)"
+          echo "TC=$tc" >> "$GITHUB_ENV"
+      - name: Machine
+        run: |
+          echo "RUNNER $(uname -m), $(nproc) cores, $(lscpu | sed -n 's/^Model name: *//p' | head -1), $(free -g | awk '/Mem:/{print $2}') GB"
+          df -h / "$RUNNER_TEMP"
+      - name: Place
+        run: |
+          if [ "${{ matrix.disk }}" = tmpfs ]; then
+            sudo mkdir -p /ram && sudo mount -t tmpfs -o size=11g tmpfs /ram && sudo chown "$USER" /ram
+            echo "OUTBASE=/ram" >> "$GITHUB_ENV"
+          else
+            echo "OUTBASE=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          fi
+      - name: Time needed and full, 5 rounds
+        run: |
+          set -euo pipefail
+          for s in needed full; do
+            bash ci/bench.sh "$RUNNER_TEMP/cap-$s" "$OUTBASE" "$s" 5 "$RUNNER_TEMP/times.tsv" "tc=$TC" "gnu=$GNU" "musl=$MUSL"
+          done
+      - name: Medians
+        run: |
+          python3 - "$RUNNER_TEMP/times.tsv" <<'PY'
+          import json, statistics, sys
+          rows = {}
+          for line in open(sys.argv[1]):
+              s, r, name, res, syncs = line.rstrip('\n').split('\t')
+              rows.setdefault((s, name), []).append(json.loads(res))
+          for (s, name), rs in sorted(rows.items()):
+              w = sorted(x['wall'] for x in rs)
+              m = max(x['maxrss_mib'] for x in rs)
+              print(f"MEDIAN {s} {name}: wall {statistics.median(w):.2f} s ({w[0]:.2f}-{w[-1]:.2f}), user {statistics.median(x['user'] for x in rs):.1f}, sys {statistics.median(x['sys'] for x in rs):.1f}, peak RSS {m} MiB, fails {sum(x['fails'] for x in rs)}")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: times-${{ matrix.arch }}-${{ matrix.disk }}
+          path: ${{ runner.temp }}/times.tsv
+          retention-days: 7
