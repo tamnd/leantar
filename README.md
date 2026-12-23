@@ -40,10 +40,15 @@ Our own changes:
   or has `..` is an error. The sizes in the file must agree with the data,
   and they do not decide how much memory the unpack takes.
 - `src/lgz.rs`: the sizes in an lgz file do not decide an allocation.
+- `src/tar.rs`: when the system does not give a stack of 1 GiB, for
+  example under `ulimit -v`, the threads try 64 MiB and then the default
+  stack. Only when that also fails does `leantar` stop, with an error.
 - `tests/damaged.rs`: cut files, flipped bits, wrong sizes and bad names.
 - `.github/workflows/same-bytes.yml` and `ci/`: the unpack of the whole
   Mathlib cache of Lean v4.36.0, v4.37.1 and v4.38.0-rc2 must give the
-  same names, modes and bytes as the leantar of the Lean toolchain.
+  same names, modes and bytes as the leantar of the Lean toolchain. The
+  fork must also work under a memory limit of 1 GiB, and with a damaged
+  file in a batch it must unpack the other files and exit with an error.
 
 ## Build
 
