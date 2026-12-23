@@ -85,7 +85,8 @@ jobs:
         run: |
           set -euo pipefail
           out=$RUNNER_TEMP/out
-          file=$(find "$out" -type f -size +0 | sort | head -1)
+          # sed reads all of its input, so that sort gets no SIGPIPE.
+          file=$(find "$out" -type f -size +0 | sort | sed -n 1p)
           cp -p "$file" "$RUNNER_TEMP/keep"
           # Flip the low bit of the first byte. The file can be read-only.
           python3 -c 'import os, sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[0]^=1; m=os.stat(p).st_mode; os.chmod(p, 0o600); open(p,"wb").write(b); os.chmod(p, m)' "$file"

@@ -177,7 +177,9 @@ jobs:
           file "target/${TARGET}/release/leantar"
           # busybox:musl has no glibc and no dynamic loader of glibc.
           docker run --rm -v "${PWD}/target/${TARGET}/release:/w:ro" busybox:musl \
-            sh -c 'ls /lib && /w/leantar --version'
+            sh -c 'for l in /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-aarch64.so.1; do
+              if [ -e "$l" ]; then echo "$l is there" >&2; exit 1; fi
+            done; /w/leantar --version'
       - name: Package
         id: package
         shell: bash
