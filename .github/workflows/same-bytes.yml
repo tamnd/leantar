@@ -3,6 +3,8 @@ name: Same bytes
 # Unpacks the whole Mathlib cache of three Lean releases with the leantar of
 # the Lean toolchain and with this fork, and fails if the two trees differ
 # in a name, a mode or a byte. The fork is built for glibc and for musl.
+# Then the fork must work within a memory limit, and must unpack the good
+# files of a batch with a damaged file and exit with an error.
 on:
   push:
     branches: [master]
@@ -102,3 +104,8 @@ jobs:
             fi
             echo "The compare finds a changed $k"
           done
+      - name: Check a memory limit and a damaged file in a batch
+        run: |
+          set -euo pipefail
+          tc=$(find ~/.cache/zan/toolchains-v1 -path '*/bin/leantar.real' | head -1)
+          python3 ci/limits.py "$RUNNER_TEMP/cap" "$tc" "$PWD/target/${TARGET}/release/leantar"
