@@ -43,12 +43,18 @@ Our own changes:
 - `src/tar.rs`: when the system does not give a stack of 1 GiB, for
   example under `ulimit -v`, the threads try 64 MiB and then the default
   stack. Only when that also fails does `leantar` stop, with an error.
+- `src/ltar.rs`: the unpack of one `.ltar` file renames the trace into
+  place after the other files, not before them. Lake takes a module whose
+  trace has the right hash as built, so a kill in the middle of the
+  renames no longer leaves a trace with some files missing.
 - `tests/damaged.rs`: cut files, flipped bits, wrong sizes and bad names.
 - `.github/workflows/same-bytes.yml` and `ci/`: the unpack of the whole
   Mathlib cache of Lean v4.36.0, v4.37.1 and v4.38.0-rc2 must give the
   same names, modes and bytes as the leantar of the Lean toolchain. The
   fork must also work under a memory limit of 1 GiB, and with a damaged
   file in a batch it must unpack the other files and exit with an error.
+  When it is killed in the middle of the renames, the trace must not be
+  in place.
 
 ## Build
 
