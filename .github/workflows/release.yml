@@ -2,9 +2,15 @@ name: Release
 
 # A tag of this fork looks like v0.1.21-zan.1, so that it is never the same
 # as a tag of leangz.
+#
+# A pull request that changes this file or the crate builds and checks the
+# archives, but does not attest or publish them.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+-zan.[0-9]+"]
+  pull_request:
+    branches: [master]
+    paths: [".github/workflows/release.yml", "Cargo.toml", "Cargo.lock", "src/**"]
   workflow_dispatch:
     inputs:
       tag:
@@ -22,6 +28,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_VERSION: "1.100.1"
+  ZIG_VERSION: "0.17.1"
+  CARGO_ZIGBUILD_VERSION: "0.25.1"
 
 jobs:
   plan:
@@ -31,20 +39,30 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
+      ref: ${{ steps.tag.outputs.ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag || github.sha }}
       - name: Check that the tag matches the crate version
         id: tag
         env:
+          EVENT: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
-          tag="${INPUT_TAG:-${REF_NAME}}"
-          version="${tag#v}"
           crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "${EVENT}" = pull_request ]; then
+            tag="v${crate}"
+            ref="${SHA}"
+          else
+            tag="${INPUT_TAG:-${REF_NAME}}"
+            ref="${tag}"
+          fi
+          version="${tag#v}"
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
           if [ "${version}" != "${crate}" ]; then
             echo "Tag ${tag} does not match the crate version ${crate}" >&2
             exit 1
@@ -65,6 +83,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # glibc: the oldest glibc that the program runs on. glibc_max: the
+          # highest GLIBC_ symbol version in bin/lean and its libraries of
+          # Lean v4.32.0, the oldest toolchain that zan supports.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, glibc: "2.17", glibc_max: "2.17", test: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, glibc: "2.17", glibc_max: "2.27", test: true }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, musl: true, test: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true, test: true }
           - { target: aarch64-apple-darwin, os: macos-latest, test: true }
@@ -79,7 +102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.ref }}
       - name: Install musl tools
         if: matrix.musl
         run: |
@@ -92,13 +115,52 @@ jobs:
         run: |
           rustup toolchain install "${RUST_VERSION}" --profile minimal --target "${TARGET}"
           rustup default "${RUST_VERSION}"
+      - name: Install zig and cargo-zigbuild
+        if: matrix.glibc
+        shell: bash
+        run: |
+          # zig links the program against the glibc version of the target
+          # name, for example x86_64-unknown-linux-gnu.2.17.
+          case "$(uname -m)" in
+            x86_64) sum=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
+            aarch64) sum=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;
+            *) echo "no zig for $(uname -m)" >&2; exit 1 ;;
+          esac
+          name="zig-$(uname -m)-linux-${ZIG_VERSION}"
+          curl -sSfL --retry 3 -o "${RUNNER_TEMP}/zig.tar.xz" "https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz"
+          echo "${sum}  ${RUNNER_TEMP}/zig.tar.xz" | sha256sum -c -
+          tar -C "${RUNNER_TEMP}" -xJf "${RUNNER_TEMP}/zig.tar.xz"
+          echo "${RUNNER_TEMP}/${name}" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild --version "${CARGO_ZIGBUILD_VERSION}"
       - name: Test
         if: matrix.test
         shell: bash
         run: cargo test --release --locked --target "${TARGET}"
       - name: Build
         shell: bash
-        run: cargo build --release --locked --target "${TARGET}" --bin leantar
+        env:
+          GLIBC: ${{ matrix.glibc }}
+        run: |
+          if [ -n "${GLIBC}" ]; then
+            cargo zigbuild --release --locked --target "${TARGET}.${GLIBC}" --bin leantar
+          else
+            cargo build --release --locked --target "${TARGET}" --bin leantar
+          fi
+      - name: Check the glibc versions
+        if: matrix.glibc
+        shell: bash
+        env:
+          GLIBC_MAX: ${{ matrix.glibc_max }}
+        run: |
+          file="target/${TARGET}/release/leantar"
+          versions="$(objdump -T "${file}" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV)"
+          echo "GLIBC_ versions of leantar: $(echo "${versions}" | tr '\n' ' ')"
+          max="$(echo "${versions}" | tail -n 1)"
+          if [ "$(printf '%s\n' "${max}" "${GLIBC_MAX}" | sort -V | tail -n 1)" != "${GLIBC_MAX}" ]; then
+            echo "leantar needs GLIBC_${max}, but bin/lean of Lean v4.32.0 needs only GLIBC_${GLIBC_MAX}" >&2
+            exit 1
+          fi
+          "${file}" --version
       - name: Package
         id: package
         shell: bash
@@ -132,6 +194,7 @@ jobs:
           fi
           echo "archive=${archive}" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.event_name != 'pull_request'
         with:
           subject-path: ${{ steps.package.outputs.archive }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -143,6 +206,7 @@ jobs:
   publish:
     name: Publish the GitHub release
     needs: [plan, build]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -168,7 +232,8 @@ jobs:
           cat > notes.md <<EOF
           leantar ${VERSION}, from the tamnd fork of leangz. README.md in each
           archive says what is changed from leangz. sha256.sum has the SHA-256
-          of each archive. Check the build attestation with:
+          of each archive. The gnu programs need glibc 2.17 or newer. The musl
+          programs are static. Check the build attestation with:
 
               gh attestation verify <archive> --repo ${GITHUB_REPOSITORY}
           EOF

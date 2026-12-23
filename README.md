@@ -44,10 +44,15 @@ cargo test
 
 A tag `v<version>-zan.<n>`, for example `v0.1.21-zan.1`, starts the
 release workflow. It makes one archive for each of these targets:
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
 `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
 `x86_64-apple-darwin`, `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`.
-The Linux programs are static, so they also run on a glibc system. Each
-archive has `leantar`, `README.md` and `LICENSE`. The release also has
+
+The `gnu` programs need glibc 2.17 or newer. bin/lean of each supported
+Lean release needs it too, so they run where Lean runs. The `musl`
+programs are static and run on any Linux system.
+
+Each archive has `leantar`, `README.md` and `LICENSE`. The release also has
 `sha256.sum` and a build attestation for each archive:
 
 ```
