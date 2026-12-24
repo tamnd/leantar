@@ -1,6 +1,6 @@
 [package]
 name = "leangz"
-version = "0.1.21-zan.2"
+version = "0.1.21-zan.3"
 edition = "2021"
 default-run = "leangz"
 

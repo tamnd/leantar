@@ -636,6 +636,8 @@ pub fn unpack<R: BufRead + Seek>(
       )?
     }
   }
+  // The files of the trace. They are renamed last (see below).
+  let trace_files = uncommitted.len();
   while let Some(path) = read_cstr_path(true, &mut buf, &mut tarfile)? {
     if let Some(path) = path {
       let compression = tarfile.read_u8()?;
@@ -664,6 +666,10 @@ pub fn unpack<R: BufRead + Seek>(
       return Err(UnpackError::BadLtar)
     }
   }
+  // Rename the trace last. Lake and zan take a module whose trace has the
+  // right hash as unpacked. If the process is killed while it renames, a
+  // trace that is in place would hide the files that are not.
+  uncommitted.rotate_left(trace_files);
   let mut rollback = vec![];
   if let Err(e) =
     uncommitted.into_iter().try_for_each(|file| file.save().map(|path| rollback.push(path)))
