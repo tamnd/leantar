@@ -27,7 +27,7 @@ Our own changes:
 
 - `src/lgz.rs`: `LeanVersion::parse` uses `map_or`, for nightly clippy.
   The behaviour does not change.
-- `Cargo.toml` and `Cargo.lock`: the version is `0.1.21-zan.2`, so that
+- `Cargo.toml` and `Cargo.lock`: the version is `0.1.21-zan.3`, so that
   `leantar --version` shows the fork.
 - `.github/workflows/release.yml`: builds the release archives of the fork
   (see below).
@@ -77,7 +77,7 @@ cargo test
 
 ## Releases
 
-A tag `v<version>-zan.<n>`, for example `v0.1.21-zan.2`, starts the
+A tag `v<version>-zan.<n>`, for example `v0.1.21-zan.3`, starts the
 release workflow. It makes one archive for each of these targets:
 `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
 `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
@@ -92,5 +92,5 @@ Each archive has `leantar`, `README.md` and `LICENSE`. The release also has
 
 ```
 sha256sum -c --ignore-missing sha256.sum
-gh attestation verify leantar-v0.1.21-zan.2-x86_64-unknown-linux-musl.tar.gz --repo tamnd/leantar
+gh attestation verify leantar-v0.1.21-zan.3-x86_64-unknown-linux-musl.tar.gz --repo tamnd/leantar
 ```
